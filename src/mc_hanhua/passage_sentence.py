@@ -37,9 +37,9 @@ from .passage_layout import PASSAGE_METADATA, divider_rows, fixed_edges, passage
 from .policy import should_send_to_ai
 from .task_records import unit_key
 
-SENTENCE_VERSION = "6"
+SENTENCE_VERSION = "7"
 # Raw replies depend only on the request text and its terms, not on how D cuts them.
-REQUEST_CACHE_VERSION = "1"
+REQUEST_CACHE_VERSION = "2"
 PROVIDER = "sentence"
 NAME_CONFIG_FORMAT = "mc-hanhua-passage-names"
 _MEMORY_PREFIX = "\x00passage-sentence\x00"
@@ -226,9 +226,12 @@ class _Requests:
         self._key_locks: dict[tuple[str, str], threading.Lock] = {}
 
     def ask(self, text: str, glossary: Glossary, kind: str) -> str | None:
-        terms = self.translator._relevant_terms(text, glossary)
+        relevant = getattr(self.translator, "_relevant_terms", None)
+        terms = (relevant(text, glossary) if relevant is not None else
+                 [(e.source, e.target) for e in glossary.entries if e.source.lower() in text.lower()])
         context = f"passage-sentence:{REQUEST_CACHE_VERSION}:{kind}:" + hashlib.sha256(
-            json.dumps(terms, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+            json.dumps([terms, getattr(self.translator, "model", ""), getattr(self.translator, "base_url", "")],
+                       ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
         key = _MEMORY_PREFIX + text
         with self.lock:
             key_lock = self._key_locks.setdefault((key, context), threading.Lock())
@@ -244,12 +247,17 @@ class _Requests:
                 if self.budget is not None and self.sent >= self.budget:
                     raise _BudgetExhausted
                 self.sent += 1
-            reply = self.translator._request_mt_text(text, glossary, timeout=90)
-            if not reply or not reply[0].strip():
+            public = getattr(self.translator, "request_sentence", None)
+            if public is not None:
+                content = public(text, glossary)
+            else:
+                reply = self.translator._request_mt_text(text, glossary, timeout=90)
+                content = reply[0] if reply else None
+            if not content or not content.strip():
                 return None
             if self.memory is not None:
-                self.memory.put(key, reply[0], context, "passage-sentence")
-            return reply[0]
+                self.memory.put(key, content, context, "passage-sentence")
+            return content
 
 
 class _BudgetExhausted(Exception):
@@ -273,6 +281,20 @@ def _classify(members: list[_Member], names: dict[str, str]) -> None:
 
 
 def _glossary(base: Glossary, names: dict[str, str], members: list[_Member]) -> Glossary:
+    scoped: dict[str, str] = {}
+    for member in members:
+        if member.unit is None:
+            continue
+        effective = base.for_unit(member.unit)
+        for entry in effective.entries:
+            if entry.source.lower() not in member.core.lower():
+                continue
+            key = entry.source.lower()
+            target = effective.exact[key]
+            if key in scoped and scoped[key] != target:
+                raise ValueError("conflicting_scoped_terms")
+            scoped[key] = target
+    base = base.merge(Glossary([GlossaryEntry(k, v, priority=700) for k, v in scoped.items()]))
     entries = [GlossaryEntry(en, zh, note="map name config", priority=800) for en, zh in names.items()]
     for member in members:
         if member.kind == "locked":
@@ -471,7 +493,11 @@ def _translate_passage(passage: _Passage, base: Glossary, names: dict[str, str],
     # Members are shared between a chain attempt and the single-passage retry.
     for member in members:
         member.tagged = False
-    glossary = _glossary(base, names, members)
+    try:
+        glossary = _glossary(base, names, members)
+    except ValueError:
+        passage.outcome.update(status="fallback", reason="conflicting_scoped_terms")
+        return
     joined = _plain_request(members)
     outcome = passage.outcome
     fails: list[str] = []
@@ -558,7 +584,7 @@ def propose_sentence_records(
     from .text_components import apply_command_text, command_locator_offset
 
     stats: Counter = Counter()
-    if not hasattr(translator, "_request_mt_text") or not hasattr(translator, "_relevant_terms"):
+    if not hasattr(translator, "request_sentence") and not hasattr(translator, "_request_mt_text"):
         return [], {"enabled": True, "available": False, "reason": "translator_without_whole_text_mt"}, []
     name_map = dict(names.names) if names is not None else {}
     wrap = map_wrap_width(line for rel, line in commands if rel.endswith(".mcfunction"))
@@ -610,6 +636,12 @@ def propose_sentence_records(
             if keys & set(blocked_keys):
                 return members, "skipped_manual_revision"
             _classify(members, name_map)
+            for member in members:
+                if member.unit is not None and member.writable and member.kind == "free":
+                    effective = glossary.for_unit(member.unit)
+                    target = effective.exact_match(_norm_name(member.core))
+                    if target is not None:
+                        member.kind, member.term = "name", target
             return members, None
 
         built = {tuple(run): build(run) for run in passages(components)}

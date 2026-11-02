@@ -14,6 +14,7 @@ class RiskLevel(str, Enum):
 
 
 FAILURE_REASON_LABELS = {
+    "map_term_conflict": "地图术语不一致",
     "missing_api_key": "缺少 API Key",
     "network_disconnected": "服务端断开连接",
     "network_error": "网络连接失败",

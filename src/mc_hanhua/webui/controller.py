@@ -1066,7 +1066,7 @@ class TaskController:
         if not stats.get("enabled"):
             return
         if not stats.get("available", True):
-            self._log("整句翻译（D）未执行：当前模型不支持整句翻译，需要 Qwen-MT 专用翻译模型。", level="warn")
+            self._log("整句翻译（D）未执行：当前模型不支持整句候选接口。", level="warn")
             return
         self._log(
             f"整句翻译（D）：适用 {stats.get('passages_considered', 0)} 段，新采纳 {stats.get('adopted', 0)} 段，"
@@ -1359,7 +1359,7 @@ class TaskController:
                 "enabled": self.passage_sentence,
                 "names": self.passage_names,
                 # D needs a whole-text MT endpoint; with another provider it reports unavailable.
-                "ready": self.provider() == "qwen-mt",
+                "ready": self.provider() in {"chat", "qwen-mt"},
             },
             "runtime_problems": self.runtime_problems[-RUNTIME_PROBLEM_SNAPSHOT_LIMIT:],
             "session": dict(self.session_totals),

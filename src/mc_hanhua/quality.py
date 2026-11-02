@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
-from .content_safety import candidate_content_reason, display_container_identity
+from .content_safety import candidate_content_reason, component_reading_order, display_container_identity
 from .models import RiskLevel, TextUnit, TranslationGroup, structured_locator
 from .text_components import (
     INTERACTIVE_LEAF_METADATA,
@@ -26,7 +26,7 @@ from .utils import PLACEHOLDER_RE, normalize_layout_newlines, peel_text_edges, p
 #: instead of answering a rule set they were never judged by.
 QUALITY_CACHE_VERSION = "context-v9"
 BOOK_CACHE_VERSION = "book-context-v4"
-LAYOUT_CACHE_VERSION = "layout-v4"
+LAYOUT_CACHE_VERSION = "layout-v5"
 #: Name of the input-version-scoped translation memory. The rule generation is
 #: part of the file name (as it is part of every context key) because rows
 #: written under an older grammar are unreachable and must not look like a
@@ -97,11 +97,16 @@ def quality_memory_context(unit: TextUnit) -> str:
     owner, container = semantic_owner(unit)
     version = LAYOUT_CACHE_VERSION if container in {"sign", "text-display"} else (BOOK_CACHE_VERSION if container == "book" else QUALITY_CACHE_VERSION)
     context = f"{version}|{unit.file_path}|{unit.format}|{owner}|{unit.context}"
+    if container in {"sign", "text-display", "book", "lore"}:
+        from .sentence_protocol import VERSION
+        context = f"{version}|{unit.file_path}|{unit.format}|{owner}|{VERSION}|{unit.context}"
     # Nested archives share in-archive file paths; without the chain in the
     # namespace, one archive's translations would leak into another's (A08).
     chain = unit.metadata.get("archive_chain") or []
     if chain:
         context += "|archive:" + ">".join(str(part) for part in chain)
+    if unit.metadata.get("glossary_context"):
+        context += "|terms:" + str(unit.metadata["glossary_context"])
     return context
 
 
@@ -140,7 +145,7 @@ def build_translation_groups(units: list[TextUnit]) -> list[TranslationGroup]:
                     units=chunk,
                     container_type=container_type,
                     requires_review=(
-                        container_type in {"sign", "book", "text-display", "dialogue"}
+                        container_type in {"sign", "book", "text-display", "lore", "dialogue"}
                         or any(unit.risk_level.value == "high" for unit in chunk)
                     ),
                     review_only=all(unit.suggested_target is not None for unit in chunk),
@@ -308,8 +313,7 @@ def _sign_reading_text(units: list[TextUnit]) -> str:
 def _sign_continues(first_text: str, second_text: str) -> bool:
     if not first_text or not second_text or first_text[-1] in ".!?。！？":
         return False
-    first_char = second_text[0]
-    return first_char.islower() or first_char.isdigit() or first_char in "([{'\""
+    return second_text[0].islower()
 
 
 def _chunk_members(
@@ -386,6 +390,16 @@ def _json_pointer_order(locator: str) -> tuple:
 def _unit_order(unit: TextUnit) -> tuple:
     if unit.format == "generic-json":
         return (0, _json_pointer_order(unit.locator), unit.context)
+    if unit.format == "nbt-text" and not unit.metadata.get("layout_container"):
+        locator = structured_locator(unit) or {}
+        path = locator.get("path")
+        if isinstance(path, list):
+            # Outer array identity precedes inner component order: lore/0/extra
+            # must render before lore/1/text. Never sort all roots before extras.
+            outer = tuple((0, part) if isinstance(part, int) else
+                          (1, "0") if part == "text" else
+                          (1, "1") if part == "extra" else (2, str(part)) for part in path)
+            return (0, outer, component_reading_order(unit), unit.context)
     if semantic_owner(unit)[1] == "book":
         try:
             path = (structured_locator(unit) or {}).get("path", [])
@@ -402,12 +416,12 @@ def _unit_order(unit: TextUnit) -> tuple:
         return (int(layout_order[0]) * 10000 + int(layout_order[1]), unit.context)
     layout_slot = unit.metadata.get("layout_slot")
     if isinstance(layout_slot, tuple) and layout_slot:
-        return (int(layout_slot[0]) * 10000 + (int(layout_slot[1]) if len(layout_slot) > 1 else 0), unit.context)
+        return (int(layout_slot[0]) * 10000 + (int(layout_slot[1]) if len(layout_slot) > 1 else 0), component_reading_order(unit), unit.context)
     layout_line = unit.metadata.get("layout_line")
     if isinstance(layout_line, int):
-        return (layout_line, unit.context)
+        return (layout_line, component_reading_order(unit), unit.context)
     line = _mcfunction_line(unit)
-    return (line if line is not None else 0, unit.context)
+    return (line if line is not None else 0, component_reading_order(unit), unit.context)
 
 
 def _mcfunction_line(unit: TextUnit) -> int | None:
@@ -610,6 +624,9 @@ def validate_passage_member(unit: TextUnit, candidate: object) -> str | None:
         return "unexpected_expansion"
     if source.strip() and not candidate.strip():
         return "empty_candidate"
+    compact = re.sub(r"\s+", "", candidate)
+    if any(re.sub(r"\s+", "", term) not in compact for term in unit.metadata.get("required_map_terms", [])):
+        return "map_term_conflict"
     return None
 
 
@@ -1751,6 +1768,11 @@ def validate_reuse(
         return ReuseResult(None, "newline_structure")
     text = repaired
     reason = validate_contextual_target(source, text, strict_newlines=rule.strict)
+    if reason is None and source_text is None:
+        # All origins, including memory and manual edits, obey the same map terms.
+        compact = re.sub(r"\s+", "", text)
+        if any(re.sub(r"\s+", "", term) not in compact for term in unit.metadata.get("required_map_terms", [])):
+            reason = "map_term_conflict"
     if reason is None and not text.strip() and source.strip():
         # A sign or TextDisplay slot may legitimately be emptied; anything else
         # losing its text is a rejection, not a translation -- unless this exact

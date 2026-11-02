@@ -14,6 +14,7 @@ from collections.abc import Iterable
 from .models import TextUnit, structured_locator
 
 _ARTIFACT_PATTERNS = (
+    re.compile(r"\[动态显示内容\]"),
     re.compile(r"@@(?:\d+|OK)@@"),
     re.compile(r"\[page=(?:\d+|未知)\]"),
     re.compile(r"```"),
@@ -26,6 +27,29 @@ _NEGATIVE_ACTION = re.compile(
 )
 _CHINESE_NEGATIVE = re.compile(r"不|勿|别|禁止|切忌|避免|无需|不能")
 _CONSONANT_RUN = re.compile(r"[B-DF-HJ-NP-TV-Z]{5,}")
+
+
+def complete_component_context(raw: str) -> str | None:
+    """Read every display leaf, including filtered articles, without granting writes."""
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+
+    def read(node):
+        if isinstance(node, str):
+            return node
+        if isinstance(node, list):
+            return "".join(read(child) for child in node)
+        if not isinstance(node, dict):
+            return ""
+        body = read(node.get("text", node.get("fallback", "")))
+        if any(key in node for key in ("score", "selector", "nbt", "keybind", "translate")):
+            body += "[动态显示内容]"
+        return body + read(node.get("extra", []))
+
+    text = read(value)
+    return text if text and len(text) <= 12000 else None
 
 
 def candidate_content_reason(source: str, target: str) -> str | None:
@@ -82,7 +106,24 @@ def grouped_display_units(units: Iterable[TextUnit]) -> dict[str, list[TextUnit]
         key = display_container_identity(unit)
         if key is not None:
             groups[key].append(unit)
-    return dict(groups)
+    return {key: sorted(members, key=component_reading_order) for key, members in groups.items()}
+
+
+def component_reading_order(unit: TextUnit) -> tuple[tuple[int, int], ...]:
+    """Component root text renders before extra, independently of JSON key order."""
+    locator = structured_locator(unit) or {}
+    command = locator.get("command") or {}
+    pointer = str(locator.get("json") or command.get("pointer") or command.get("json") or "")
+    parts = pointer.strip("/").split("/")
+    order: list[tuple[int, int]] = []
+    for index, part in enumerate(parts):
+        if part == "extra" and index + 1 < len(parts) and parts[index + 1].isdigit():
+            order.append((1, int(parts[index + 1])))
+        elif part.isdigit() and (index == 0 or parts[index - 1] != "extra"):
+            order.append((1, int(part)))
+        elif part in {"text", "fallback"}:
+            order.append((0, 0))
+    return tuple(order)
 
 
 def suspected_cipher_units(units: Iterable[TextUnit]) -> set[str]:
@@ -143,7 +184,7 @@ def stamp_content_context(units: list[TextUnit]) -> set[str]:
             reading = "".join(unit.source_text for unit in members)
             if len(reading) <= 12000:
                 for unit in members:
-                    unit.metadata["display_reading_context"] = reading
+                    unit.metadata.setdefault("display_reading_context", reading)
         for unit in members:
             if unit.id in protected:
                 unit.metadata["content_preservation"] = {"reason": "suspected_cipher", "origin": "container_analysis"}

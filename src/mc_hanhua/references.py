@@ -373,14 +373,15 @@ def canonical_key_for(unit: TextUnit) -> str:
     display role. Layout slots stay unique so sign reflow is never unified.
     """
 
+    suffix = "|terms:" + str(unit.metadata["glossary_context"]) if unit.metadata.get("glossary_context") else ""
     if unit.canonical_key:
-        return unit.canonical_key
+        return unit.canonical_key.split("|terms:", 1)[0] + suffix
     if unit.metadata.get("layout_container") in {"sign", "text-display"}:
         return f"layout:{unit.id}"
     if unit.object_key:
-        return f"object:{unit.object_key}"
+        return f"object:{unit.object_key}" + suffix
     _owner, role = semantic_owner(unit)
-    return f"display:{role}:{unit.source_text}"
+    return f"display:{role}:{unit.source_text}" + suffix
 
 
 def assign_canonical_keys(units: Iterable[TextUnit]) -> None:

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import re
 from pathlib import Path
 
 from .font_overrides import FontOverrides
-from .models import GlossaryEntry
+from .models import GlossaryEntry, TextUnit
 from .names import mask_names
 
 BUILTIN_ENTRIES = [
@@ -42,6 +43,10 @@ class Glossary:
         entries: list[GlossaryEntry] = []
         if suffix == ".json":
             data = json.loads(path.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict) and isinstance(data.get("entries"), list) and "decisions" in data:
+                # An evidence artifact exports global entries only; scoped
+                # decisions require their original record IDs and are not global.
+                data = data["entries"]
             if isinstance(data, dict):
                 data = [{"source": key, "target": value} for key, value in data.items()]
             for item in data:
@@ -71,6 +76,31 @@ class Glossary:
 
     def merge(self, other: Glossary) -> Glossary:
         return Glossary([*self.entries, *other.entries])
+
+    def for_unit(self, unit: TextUnit) -> Glossary:
+        """Scoped map decisions apply only to the display records that cited them."""
+        scoped = unit.metadata.get("map_glossary_entries", [])
+        if not scoped:
+            return self
+        result = self.merge(Glossary([GlossaryEntry(**row) for row in scoped]))
+        result.font_overrides = self.font_overrides
+        return result
+
+    def bind_units(self, units: list[TextUnit]) -> None:
+        """Stamp enforceable map terms for the shared reuse gate and cache identity."""
+        for unit in units:
+            effective = self.for_unit(unit)
+            auto = Glossary([e for e in effective.entries if e.note.startswith("auto:")
+                             and effective.exact.get(e.source.lower()) == e.target])
+            _, mapping = auto._mask_glossary(unit.source_text)
+            targets = sorted(set(mapping.values()))
+            if targets:
+                unit.metadata["required_map_terms"] = targets
+                signature = json.dumps([(e.source, e.target) for e in effective.entries], ensure_ascii=False)
+                unit.metadata["glossary_context"] = hashlib.sha256(signature.encode()).hexdigest()[:20]
+            else:
+                unit.metadata.pop("required_map_terms", None)
+                unit.metadata.pop("glossary_context", None)
 
     def exact_match(self, text: str) -> str | None:
         return self.exact.get(text.strip().lower())
@@ -137,6 +167,8 @@ class Glossary:
                 pattern = rf"\b{re.escape(source)}\b"
             else:
                 pattern = re.escape(source)
+            if entry.note.startswith("auto:"):
+                pattern = f"(?i:{pattern})"
             branches.append((entry, pattern))
         if not branches:
             return text, mapping

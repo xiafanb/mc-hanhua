@@ -1576,6 +1576,7 @@ def translate_units(
     from .content_safety import stamp_content_context
 
     protected_content = stamp_content_context(units)
+    glossary.bind_units(units)
     for unit in units:
         if unit.id in protected_content:
             apply_unit_policy(unit)
@@ -1638,7 +1639,7 @@ def translate_units(
                 reused += 1
                 continue
 
-        exact = glossary.exact_match(unit.source_text)
+        exact = glossary.for_unit(unit).exact_match(unit.source_text)
         if exact:
             normalized = _validated_candidate(unit, exact, origin="glossary", official_terms=official_terms)
             if normalized is not None:
@@ -2221,8 +2222,18 @@ def write_translations(
                     unit.final_target = candidate
             grouped[unit.file_path].append(unit)
 
+    failed_sentence_groups = {u.metadata.get("sentence_atomic_group") for u in units
+                              if u.metadata.get("sentence_atomic_group") and u.metadata.get("writeback_status") == "blocked"}
+    for unit in units:
+        if unit.metadata.get("sentence_atomic_group") in failed_sentence_groups:
+            unit.final_target = unit.source_text
+            unit.metadata["writeback_status"] = "blocked"
+
     changed = 0
     for rel_path, file_units in grouped.items():
+        file_units = [u for u in file_units if u.metadata.get("sentence_atomic_group") not in failed_sentence_groups]
+        if not file_units:
+            continue
         _check_cancel(cancel_event)
         path = root / rel_path
         if not path.is_file():
@@ -2262,8 +2273,27 @@ def write_translations(
                     extra={"reason": "unsupported_output"},
                 )
             continue
+        sentence_original = path.read_bytes() if any(u.metadata.get("sentence_atomic_group") for u in file_units) else None
+
+        def rollback_sentence_file():
+            if sentence_original is None:
+                return
+            from tempfile import NamedTemporaryFile
+            with NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+                temporary.write(sentence_original)
+                temporary_path = temporary.name
+            os.replace(temporary_path, path)
+            for member in file_units:
+                member.final_target = member.source_text
+                member.metadata["writeback_status"] = "failed"
+
         try:
             file_changed = plugin.write(root, path, file_units)
+            if sentence_original is not None and any(u.metadata.get("writeback_status") in {"blocked", "failed"} for u in file_units):
+                rollback_sentence_file()
+                if warnings is not None:
+                    warnings.append(f"Rolled back sentence file: {rel_path}")
+                continue
             changed += file_changed
             for unit in file_units:
                 if unit.metadata.get("writeback_status"):
@@ -2285,6 +2315,7 @@ def write_translations(
                     final=unit.final_target or "",
                 )
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            rollback_sentence_file()
             if warnings is not None:
                 warnings.append(f"Failed to write {rel_path}: {exc}")
             for unit in file_units:
@@ -2704,6 +2735,7 @@ def run_translation(
     passage_reflow: bool = True,
     passage_sentence: bool = False,
     passage_names: Path | None = None,
+    auto_glossary: bool = True,
     _preflight: bool = True,
     _write_failure_log: bool = True,
     task_root: Path | None = None,
@@ -2741,7 +2773,10 @@ def run_translation(
 
         _check_cancel(cancel_event)
         glossary = Glossary.builtin().merge(load_existing_zh_cn_glossary(working_root))
-        if glossary_path:
+        from .auto_glossary import read_evidence_artifact
+
+        reviewed_artifact = read_evidence_artifact(glossary_path) if glossary_path else None
+        if glossary_path and reviewed_artifact is None:
             glossary = glossary.merge(Glossary.from_file(glossary_path))
 
         memory_path = memory_path or (working_root / ".mc-hanhua" / MEMORY_DB_FILENAME)
@@ -2806,6 +2841,33 @@ def run_translation(
             scanned=len(scan_result.text_units),
             filtered_counts=dict(scan_result.filtered_counts),
         )
+        if reviewed_artifact is not None:
+            from .auto_glossary import apply_evidence_artifact
+
+            entries = apply_evidence_artifact(reviewed_artifact, scan_result.text_units, glossary, input_fingerprint)
+            overrides = glossary.font_overrides
+            glossary = glossary.merge(Glossary(entries))
+            glossary.font_overrides = overrides
+            emit_event(stage="auto_glossary", extra={"source": "reviewed", "entries": len(entries)})
+        elif auto_glossary:
+            from .auto_glossary import AUTO_GLOSSARY_FILENAME, build_auto_glossary
+
+            _emit(progress_callback, "scan", "正在生成本图术语表", 19, current_file=str(working_root))
+            auto_entries, auto_stats = build_auto_glossary(
+                scan_result.text_units, glossary, translator,
+                memory_path.parent / "glossaries" / input_fingerprint / AUTO_GLOSSARY_FILENAME, input_fingerprint,
+            )
+            if auto_stats.get("source") == "failed":
+                raise TranslationPaused("自动术语表尚未生成成功，已停止正文翻译；重试会复用成功的术语请求。"
+                                        f"阶段：{auto_stats.get('reason', 'unknown')}")
+            if auto_entries:
+                overrides = glossary.font_overrides
+                glossary = glossary.merge(Glossary(auto_entries))
+                glossary.font_overrides = overrides
+            emit_event(stage="auto_glossary", extra=auto_stats)
+            _emit(progress_callback, "scan", f"本图术语表：{auto_stats.get('source')}，"
+                  f"全局词形 {auto_stats.get('entries', 0)}，固定保留原文 {auto_stats.get('preserved', 0)}", 19,
+                  progress, scanned=len(scan_result.text_units))
         translated, reused, skipped = translate_units(
             [u for u in scan_result.text_units if not u.metadata.get("desktop_skip")],
             glossary,
@@ -2836,6 +2898,14 @@ def run_translation(
             # A remembered D passage is only valid for the name config it was
             # made with; any other one is forgotten and the passage re-proposed.
             provider_tag = sentence_provider(names)
+            # A sentence record cannot outlive the effective scoped terms or
+            # the provider that proposed it. Raw request caching is separate.
+            sentence_context = json.dumps([
+                getattr(translator, "model", ""), getattr(translator, "base_url", ""),
+                [(entry.source, entry.target, entry.priority) for entry in glossary.entries],
+                [(unit.id, unit.metadata.get("glossary_context", "")) for unit in scan_result.text_units],
+            ], ensure_ascii=False)
+            provider_tag += ":" + hashlib.sha256(sentence_context.encode("utf-8")).hexdigest()[:16]
             for _provider, record in remembered_sentence:
                 if record.get("provider") != provider_tag:
                     memory.delete_passage(str(record.get("passage_id")))
@@ -3011,6 +3081,12 @@ def run_translation(
         report.passage_revisions = passage_statuses
         report.passage_reflow = reflow_stats
         report.passage_sentence = {**sentence_stats, "outcomes": sentence_outcomes}
+        static_protocol = Counter(unit.metadata["sentence_protocol"] for unit in all_units
+                                  if "sentence_protocol" in unit.metadata)
+        if static_protocol:
+            # These count observed unit-level protocol outcomes, not semantic
+            # correctness or the number of successfully published sentences.
+            report.passage_sentence["static_protocol_units"] = dict(static_protocol)
         write_json_report(json_report_path, report, all_units)
         write_html_report(html_report_path, report, all_units)
         if task_root is not None:

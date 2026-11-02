@@ -1125,6 +1125,10 @@ def _add_nbt_string_units(
     chunk_id: str | None,
 ) -> None:
     layout_metadata = _nbt_layout_metadata(root, path, chunk_id)
+    from .content_safety import complete_component_context
+    complete = complete_component_context(value)
+    if complete is not None:
+        layout_metadata = {**layout_metadata, "display_reading_context": complete}
     json_entries = _extract_json_entries(value, file_path=rel)
     if json_entries:
         for entry, text in json_entries:

@@ -325,7 +325,7 @@ function applySnapshot(data) {
   $("clearPassageNames").disabled = !!data.busy || !sentence.names;
   const note = $("passageSentenceNote");
   note.dataset.base = note.dataset.base || note.textContent;
-  note.textContent = note.dataset.base + (sentence.enabled && !sentence.ready ? "（当前模型不是 Qwen-MT，开启后不会执行。）" : "");
+  note.textContent = note.dataset.base + (sentence.enabled && !sentence.ready ? "（当前模型不支持整句接口，开启后不会执行。）" : "");
   $("npc").checked = data.npc !== false;
   // Keep in-progress dialog edits intact while snapshot pushes stream in
   // (e.g. the async model list arriving after fetch_models).
