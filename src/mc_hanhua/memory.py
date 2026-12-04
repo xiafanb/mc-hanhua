@@ -149,8 +149,12 @@ class TranslationMemory:
             return str(row[0]) if row else None
 
     def put(self, source: str, target: str, context: str = "", provider: str = "unknown") -> None:
-        with self._lock:
-            self.conn.execute(
+        self.put_many([(source, target, context)], provider)
+
+    def put_many(self, translations: list[tuple[str, str, str]], provider: str) -> None:
+        """Checkpoint related targets in a single transaction."""
+        with self._lock, self.conn:
+            self.conn.executemany(
                 """
                 insert into memory (namespace, source, context, target, provider, updated_at)
                 values (?, ?, ?, ?, ?, current_timestamp)
@@ -159,9 +163,8 @@ class TranslationMemory:
                   provider = excluded.provider,
                   updated_at = current_timestamp
                 """,
-                (self.namespace, source, context, target, provider),
+                [(self.namespace, source, context, target, provider) for source, target, context in translations],
             )
-            self.conn.commit()
 
     def close(self) -> None:
         with self._lock:

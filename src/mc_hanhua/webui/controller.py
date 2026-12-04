@@ -1270,7 +1270,7 @@ class TaskController:
         hint = unfinished_review_hint(unfinished_units(report))
         unfinished_line = f"<p>{hint}。</p>" if hint else ""
         html = (
-            f"<p>扫描 {report.scanned} · 已处理文本组 {report.groups_completed} · AI 通过 {report.units_translated}</p>"
+            f"<p>扫描 {report.scanned} · 已处理文本组 {report.groups_completed} · 已翻译文本 {report.units_translated}</p>"
             f"{run_line}"
             f"{unfinished_line}"
             f"<p>待处理问题 {self.stats.get('issues', 0)}。保存草稿不会改现有包；生成修订副本会重新审计并另存。</p>"

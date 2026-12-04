@@ -27,6 +27,129 @@ _NEGATIVE_ACTION = re.compile(
 )
 _CHINESE_NEGATIVE = re.compile(r"不|勿|别|禁止|切忌|避免|无需|不能")
 _CONSONANT_RUN = re.compile(r"[B-DF-HJ-NP-TV-Z]{5,}")
+_PARAGRAPH_BREAK = re.compile(r"\r?\n(?:[ \t]*\r?\n)+")
+_FIGURE_ROW = re.compile(r"[ \t\[\]{}()/\\|+_=.<>\-Xx\u2500-\u257f\u23af]+")
+_FIGURE_EDGE = re.compile(r"[\[\]/\\|+\u2500-\u257f\u23af]")
+_FIGURE_LABEL = re.compile(r"([ \t]*[\[\]/\\|+\u2500-\u257f\u23af]+[ \t]{2,})(?=\w)")
+_SOURCE_STEP = re.compile(r"\bStep[ \t]+([0-9]+)[ \t]*[:：]", re.IGNORECASE)
+_TARGET_STEP = re.compile(r"(?:第[ \t]*([0-9]+)[ \t]*步|步骤[ \t]*([0-9]+))[ \t]*[:：]")
+_STEP_NEGATION = re.compile(r"\b(?:without|never|do\s+not|don't)\b", re.IGNORECASE)
+_LORE_CONTROL = re.compile(r"^\s*On[ \t]+(Punch|Use)[ \t]*[:：]", re.IGNORECASE)
+_CONTROL_TRANSLATIONS = {
+    "punch": re.compile(r"^\s*(?:攻击|出拳|挥拳|挥击|按(?:下)?攻击键|左键(?:点击)?)(?:时)?[ \t]*[:：]"),
+    "use": re.compile(r"^\s*(?:使用|按(?:下)?使用键|右键(?:点击)?)(?:时)?[ \t]*[:：]"),
+}
+_LORE_ELEMENTS = {
+    "fire": ("火焰", "烈焰", "火"),
+    "ice": ("寒冰", "冰霜", "冰"),
+    "lightning": ("闪电", "雷电", "雷霆"),
+}
+
+
+def lore_element_labels(unit: TextUnit) -> tuple[str, ...]:
+    return _LORE_ELEMENTS.get(unit.source_text.strip().lower(), ()) if unit.metadata.get("lore_element_color") else ()
+
+
+def lore_element_reason(unit: TextUnit, target: str) -> str | None:
+    labels = lore_element_labels(unit)
+    if labels and target != unit.source_text and target.strip() not in labels:
+        return "lore_element_color"
+    return None
+
+
+def mark_lore_element_colors(parts: list[tuple[str, dict]], complete: str | None) -> None:
+    """Mark a final element word in a static, contrasting-color power phrase."""
+    if not complete or "\n" in complete or len(parts) < 2 or any(
+        "component_style" not in attrs or attrs.get("component_interactive") for _, attrs in parts
+    ):
+        return
+    last_text, last_attrs = parts[-1]
+    element = last_text.strip().lower()
+    if element not in _LORE_ELEMENTS or not re.search(rf"\b(?:the )?power of\s+{element}[.!]?\s*$", complete, re.IGNORECASE):
+        return
+    color = json.loads(last_attrs["component_style"]).get("color")
+    if color and any(json.loads(attrs["component_style"]).get("color") != color for _, attrs in parts[:-1]):
+        last_attrs["lore_element_color"] = True
+
+
+def book_paragraphs(text: str) -> list[str]:
+    return [part for part in _PARAGRAPH_BREAK.split(text.strip()) if part.strip()]
+
+
+def book_figure_prefixes(text: str) -> dict[int, str]:
+    """Recognize multi-row drawings, with optional labels after fixed padding."""
+    lines = text.splitlines()
+    rows = {index: line for index, line in enumerate(lines)
+            if _FIGURE_ROW.fullmatch(line) and _FIGURE_EDGE.search(line)}
+    if len(rows) < 3 or not any(i + 1 in rows and i + 2 in rows for i in rows):
+        return {}
+    for index in range(min(rows), min(len(lines), max(rows) + 2)):
+        label = _FIGURE_LABEL.match(lines[index])
+        if index not in rows and label:
+            rows[index] = label[1]
+            following = index + 1
+            if following < len(lines) and following not in rows:
+                indent = re.match(r"[ \t]+", lines[following])
+                if indent and len(indent[0]) >= len(label[1]) and lines[following].strip():
+                    rows[following] = indent[0]
+    return rows
+
+
+def book_content_reason(source: str, target: str) -> str | None:
+    if source == target:
+        return None
+    figure = book_figure_prefixes(source)
+    if figure:
+        original = source.splitlines()
+        actual = target.splitlines()
+        if len(actual) != len(original) or any(
+            actual[i] != prefix if original[i] == prefix
+            else not actual[i].startswith(prefix) or not actual[i][len(prefix):].strip()
+            for i, prefix in figure.items()
+        ):
+            return "book_figure"
+    paragraphs = book_paragraphs(source)
+    if len(paragraphs) > 1 and len(paragraphs) != len(book_paragraphs(target)):
+        return "book_paragraphs"
+    return book_step_reason(source, target)
+
+
+def book_step_reason(source: str, target: str) -> str | None:
+    """Compare numbered instructions at the same position, including split leaves."""
+    if source == target:
+        return None
+    original = list(_SOURCE_STEP.finditer(source))
+    if not original:
+        return None
+    actual = list(_TARGET_STEP.finditer(target))
+    if [step[1] for step in original] != [step[1] or step[2] for step in actual]:
+        return "book_steps"
+    for index, (before, after) in enumerate(zip(original, actual, strict=True)):
+        source_end = original[index + 1].start() if index + 1 < len(original) else len(source)
+        target_end = actual[index + 1].start() if index + 1 < len(actual) else len(target)
+        instruction = target[after.end():target_end]
+        if (_STEP_NEGATION.search(source, before.end(), source_end)
+                and re.search(r"[\u4e00-\u9fff]", instruction)
+                and not _CHINESE_NEGATIVE.search(instruction)):
+            return "instruction_negation"
+    return None
+
+
+def numbered_book_steps(text: str, *, translated: bool = False) -> list[tuple[str, str]]:
+    pattern = _TARGET_STEP if translated else _SOURCE_STEP
+    matches = list(pattern.finditer(text))
+    return [
+        (next(number for number in match.groups() if number),
+         text[match.end():matches[index + 1].start() if index + 1 < len(matches) else len(text)].strip())
+        for index, match in enumerate(matches)
+    ]
+
+
+def lore_control_reason(source: str, target: str) -> str | None:
+    label = _LORE_CONTROL.match(source)
+    if label and source != target and not _CONTROL_TRANSLATIONS[label[1].lower()].match(target):
+        return "lore_control"
+    return None
 
 
 def complete_component_context(raw: str) -> str | None:
@@ -50,6 +173,30 @@ def complete_component_context(raw: str) -> str | None:
 
     text = read(value)
     return text if text and len(text) <= 12000 else None
+
+
+def component_attributes(raw: str, pointer: str) -> dict:
+    """Resolve inherited style/interaction on a JSON leaf, for bounded grouping."""
+    style = {}
+    interaction = False
+    try:
+        node = json.loads(raw)
+        parts = [] if not pointer else pointer.lstrip("/").split("/")
+        for part in [*parts, None]:
+            if isinstance(node, dict):
+                for key in ("color", "font", "bold", "italic", "underlined", "strikethrough", "obfuscated", "shadow_color"):
+                    if key in node:
+                        if node[key] is None:
+                            return {}
+                        style[key] = node[key]
+                interaction |= any(key in node for key in ("clickEvent", "click_event", "hoverEvent", "hover_event", "insertion"))
+            if part is None:
+                break
+            part = part.replace("~1", "/").replace("~0", "~")
+            node = node[int(part)] if isinstance(node, list) else node[part]
+        return {"component_style": json.dumps(style, sort_keys=True), "component_interactive": interaction}
+    except (ValueError, TypeError, KeyError, IndexError):
+        return {}
 
 
 def candidate_content_reason(source: str, target: str) -> str | None:

@@ -40,6 +40,7 @@ from .quality import (
     build_translation_groups,
     estimate_group_requests,
     quality_memory_context,
+    semantic_owner,
     unit_outcome_status,
     validate_contextual_target,
 )
@@ -1577,7 +1578,21 @@ def translate_units(
 
     protected_content = stamp_content_context(units)
     glossary.bind_units(units)
+    reviewed_static = translator.name == "openai-compatible" and getattr(translator, "sentence_protocol_enabled", True)
+    guarded_ids: set[str] = set()
+    if reviewed_static:
+        from .semantic_review import checks_for
+
+        static_units = [unit for unit in units if semantic_owner(unit)[1] in {"book", "lore", "text-display"}
+                        and not policy_blocks_canonical_share(unit)]
+        for group in build_translation_groups(static_units):
+            if checks_for(group):
+                guarded_ids.update(unit.id for unit in group.units)
     for unit in units:
+        if unit.id in guarded_ids:
+            unit.metadata["semantic_review_cache"] = True
+        else:
+            unit.metadata.pop("semantic_review_cache", None)
         if unit.id in protected_content:
             apply_unit_policy(unit)
     assign_canonical_keys(units)
@@ -1640,7 +1655,7 @@ def translate_units(
                 continue
 
         exact = glossary.for_unit(unit).exact_match(unit.source_text)
-        if exact:
+        if exact and unit.id not in guarded_ids:
             normalized = _validated_candidate(unit, exact, origin="glossary", official_terms=official_terms)
             if normalized is not None:
                 unit.final_target = normalized
@@ -1812,18 +1827,24 @@ def translate_units(
             )
 
         processed_groups = 0
+        refused_group_units: set[str] = set()
 
         def checkpoint_group(group, targets: dict[str, str]) -> None:
             _log_ai_result(group, targets, int(getattr(translator, "groups_completed", 0)) + 1)
             nonlocal translated, reused, checkpointed_groups, processed_groups
             history_reuse = group.review_only and not group.requires_review
-            valid_completed = 0
+            staged: list[tuple[TextUnit, str]] = []
+            atomic = any(unit.metadata.get("sentence_atomic_group") for unit in group.units)
+            refused = False
             for unit in group.units:
                 if policy_blocks_canonical_share(unit):
                     keep_original_target(unit)
                     continue
                 target = targets.get(unit.id)
-                if target is None or unit.final_target is not None:
+                if unit.final_target is not None:
+                    continue
+                if target is None:
+                    refused = True
                     continue
                 if target == unit.source_text:
                     # A fallback-preserved original is not a translation (A07):
@@ -1835,16 +1856,22 @@ def translate_units(
                     continue
                 normalized = _validated_candidate(unit, target, origin="model-checkpoint", official_terms=official_terms)
                 if normalized is None:
+                    refused = True
                     continue
-                unit.final_target = normalized
-                valid_completed += 1
+                staged.append((unit, normalized))
+            if atomic and refused:
+                refused_group_units.update(unit.id for unit in group.units)
+                staged.clear()
+            if staged:
                 provider = "history-seed" if history_reuse else translator.name
-                memory.put(unit.source_text, normalized, quality_memory_context(unit), provider)
+                memory.put_many([(unit.source_text, target, quality_memory_context(unit)) for unit, target in staged], provider)
+                for unit, target in staged:
+                    unit.final_target = target
                 if history_reuse or glossary_only:
-                    reused += 1
+                    reused += len(staged)
                 else:
-                    translated += 1
-            if valid_completed == len(group.units):
+                    translated += len(staged)
+            if len(staged) == len(group.units):
                 checkpointed_groups += 1
             if progress is not None:
                 # Fold this group's outcomes in now. Identity-keyed, so a unit
@@ -1908,7 +1935,7 @@ def translate_units(
                 keep_original_target(unit)
                 skipped += 1
                 continue
-            if unit.id not in scheduled_ids:
+            if unit.id not in scheduled_ids or unit.id in refused_group_units:
                 skipped += 1
                 continue
             target = targets.get(unit.id)
@@ -2035,6 +2062,8 @@ def _unify_same_source_targets(
             keep_original_target(unit)
             continue
         if not unit.final_target:
+            continue
+        if semantic_owner(unit)[1] in {"book", "lore"} or unit.metadata.get("sentence_atomic_group"):
             continue
         # Layout containers (sign / TextDisplay slots) keep their own canonical
         # key so slot reflow is never shared. They are still indexed by source,

@@ -438,6 +438,7 @@ def _audit_display_content(result: AuditResult, root: Path, originals: list[Text
     """Reclassify source containers and inspect actual output, not candidate flags."""
     from .content_safety import candidate_content_reason, suspected_cipher_units
     from .extractors import LocatedTextReadError, read_located_text
+    from .quality import display_content_reason
 
     protected = suspected_cipher_units(originals)
     cache: dict[str, Any] = {}
@@ -456,7 +457,8 @@ def _audit_display_content(result: AuditResult, root: Path, originals: list[Text
             continue  # Parseability and located-writeback have their own gates.
         if actual == unit.source_text:
             continue
-        reason = "puzzle_content" if unit.id in protected else candidate_content_reason(unit.source_text, actual)
+        reason = ("puzzle_content" if unit.id in protected
+                  else candidate_content_reason(unit.source_text, actual) or display_content_reason(unit, actual))
         if reason:
             result.issue("error", "content", unit.file_path, "显示文本未通过内容安全复验", locator=unit.locator, reason=reason)
 

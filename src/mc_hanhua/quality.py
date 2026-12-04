@@ -10,7 +10,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
-from .content_safety import candidate_content_reason, component_reading_order, display_container_identity
+from .content_safety import (
+    book_content_reason,
+    candidate_content_reason,
+    component_reading_order,
+    display_container_identity,
+    lore_control_reason,
+    lore_element_reason,
+)
 from .models import RiskLevel, TextUnit, TranslationGroup, structured_locator
 from .text_components import (
     INTERACTIVE_LEAF_METADATA,
@@ -93,6 +100,30 @@ def is_multiline_layout_unit(unit: TextUnit) -> bool:
     return is_book_page_unit(unit)
 
 
+def display_content_reason(unit: TextUnit, target: str) -> str | None:
+    element = lore_element_reason(unit, target)
+    if element:
+        return element
+    if is_book_page_unit(unit):
+        return book_content_reason(unit.source_text, target)
+    control = lore_control_reason(unit.source_text, target)
+    context = str(unit.metadata.get("display_reading_context", ""))
+    attribute = re.fullmatch(r"\s*[+-](\d+(?:\.\d+)?)[ \t]+[A-Za-z][A-Za-z ]*\s*", context)
+    if (attribute and not re.search(r"[0-9]", unit.source_text) and semantic_owner(unit)[1] == "lore"
+            and re.search(rf"(?<![0-9.]){re.escape(attribute[1])}(?![0-9.])", target)):
+        return "lore_attribute"
+    if control:
+        if semantic_owner(unit)[1] == "lore":
+            return control
+        locator = structured_locator(unit) or {}
+        command = locator.get("command") or {}
+        if isinstance(command, dict) and command.get("kind") == "snbt" and any(
+            str(key).lower() in {"lore", "minecraft:lore"} for key in (command.get("snbt_path") or ())
+        ):
+            return control
+    return None
+
+
 def quality_memory_context(unit: TextUnit) -> str:
     owner, container = semantic_owner(unit)
     version = LAYOUT_CACHE_VERSION if container in {"sign", "text-display"} else (BOOK_CACHE_VERSION if container == "book" else QUALITY_CACHE_VERSION)
@@ -100,6 +131,8 @@ def quality_memory_context(unit: TextUnit) -> str:
     if container in {"sign", "text-display", "book", "lore"}:
         from .sentence_protocol import VERSION
         context = f"{version}|{unit.file_path}|{unit.format}|{owner}|{VERSION}|{unit.context}"
+    if unit.metadata.get("semantic_review_cache"):
+        context += "|semantic-review-v2"
     # Nested archives share in-archive file paths; without the chain in the
     # namespace, one archive's translations would leak into another's (A08).
     chain = unit.metadata.get("archive_chain") or []
@@ -617,7 +650,7 @@ def validate_passage_member(unit: TextUnit, candidate: object) -> str | None:
         return "candidate_scaffolding"
     if not structural_tokens_match(source, candidate):
         return "structural_token"
-    content_reason = candidate_content_reason(source, candidate)
+    content_reason = candidate_content_reason(source, candidate) or display_content_reason(unit, candidate)
     if content_reason:
         return content_reason
     if len(candidate.strip()) > max(80, len(source.strip()) * 4 + 16):
@@ -1768,6 +1801,8 @@ def validate_reuse(
         return ReuseResult(None, "newline_structure")
     text = repaired
     reason = validate_contextual_target(source, text, strict_newlines=rule.strict)
+    if reason is None and source_text is None:
+        reason = display_content_reason(unit, text)
     if reason is None and source_text is None:
         # All origins, including memory and manual edits, obey the same map terms.
         compact = re.sub(r"\s+", "", text)

@@ -1125,13 +1125,16 @@ def _add_nbt_string_units(
     chunk_id: str | None,
 ) -> None:
     layout_metadata = _nbt_layout_metadata(root, path, chunk_id)
-    from .content_safety import complete_component_context
+    from .content_safety import complete_component_context, component_attributes, mark_lore_element_colors
     complete = complete_component_context(value)
     if complete is not None:
         layout_metadata = {**layout_metadata, "display_reading_context": complete}
     json_entries = _extract_json_entries(value, file_path=rel)
     if json_entries:
-        for entry, text in json_entries:
+        attributes = [component_attributes(value, str(entry.get("pointer", ""))) for entry, _ in json_entries]
+        if any(str(key).lower() in {"lore", "minecraft:lore"} for key in path):
+            mark_lore_element_colors([(text, attrs) for (_, text), attrs in zip(json_entries, attributes, strict=True)], complete)
+        for (entry, text), attrs in zip(json_entries, attributes, strict=True):
             locator: dict[str, object] = {"path": path}
             if entry.get("kind") == "embedded_command":
                 locator["json_command"] = {
@@ -1152,7 +1155,7 @@ def _add_nbt_string_units(
                         locator=json.dumps(locator, ensure_ascii=False),
                         context="/".join(map(str, path)),
                         risk_level=RiskLevel.MEDIUM,
-                        metadata=dict(layout_metadata),
+                        metadata={**layout_metadata, **attrs},
                     )
                 )
             )

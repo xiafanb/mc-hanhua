@@ -426,6 +426,8 @@ def is_shareable_canonical(unit: TextUnit) -> bool:
         return False
     if unit.metadata.get("layout_container") in {"sign", "text-display"}:
         return False
+    if semantic_owner(unit)[1] in {"book", "lore"}:
+        return False
     key = unit.canonical_key or canonical_key_for(unit)
     if key.startswith("layout:"):
         return False
