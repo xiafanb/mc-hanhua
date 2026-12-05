@@ -125,6 +125,10 @@ class ScanResult:
     # Cross-file reference index (definitions / uses / locked / unresolved).
     # Typed as Any so models stays import-cycle free; pipeline stores a ReferenceIndex.
     reference_index: Any = None
+    # (rel_path, chunk_index) -> SHA-256 of padded raw chunk bytes that passed
+    # full decompression and NBT parsing during scan(). Allows take_baseline()
+    # to skip redundant decompression when raw bytes are cryptographically identical.
+    verified_mca_chunk_sha: dict[tuple[str, int], str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -240,6 +244,11 @@ class TranslationReport:
     api_requests: int = 0
     token_usage: dict[str, int] = field(default_factory=dict)
     usage_reported_requests: int = 0
+    usage_missing_requests: int = 0
+    usage_run_id: str = ""
+    usage_seq: int = 0
+    usage_breakdown: dict[str, dict[str, dict[str, int]]] = field(default_factory=dict)
+    stage_wall_ms: dict[str, int] = field(default_factory=dict)
     rate_limit_cooldowns: int = 0
     checkpointed_groups: int = 0
     seeded_drafts: int = 0
@@ -322,6 +331,11 @@ class ProgressEvent:
     api_requests: int = 0
     token_usage: dict[str, int] = field(default_factory=dict)
     usage_reported_requests: int = 0
+    usage_missing_requests: int = 0
+    usage_run_id: str = ""
+    usage_seq: int = 0
+    usage_breakdown: dict[str, dict[str, dict[str, int]]] = field(default_factory=dict)
+    stage_wall_ms: dict[str, int] = field(default_factory=dict)
     rate_limit_cooldowns: int = 0
     checkpointed_groups: int = 0
     seeded_drafts: int = 0

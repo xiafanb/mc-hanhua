@@ -233,6 +233,34 @@ def write_html_report(path: Path, report: TranslationReport, units: list[TextUni
         if report.structure_conflicts
         else ""
     )
+    cost_rows = []
+    for stage, by_model in (report.usage_breakdown or {}).items():
+        for model, metrics in (by_model or {}).items():
+            cost_rows.append(
+                f"<tr><td>{html.escape(str(stage))}</td><td>{html.escape(str(model))}</td>"
+                f"<td>{int(metrics.get('attempts', 0))} / {int(metrics.get('ok_requests', 0))}</td>"
+                f"<td>{int(metrics.get('usage_reported_requests', 0))} / {int(metrics.get('usage_missing_requests', 0))}</td>"
+                f"<td>{int(metrics.get('prompt_tokens', 0))} / {int(metrics.get('completion_tokens', 0))} "
+                f"(cached {int(metrics.get('cached_tokens', 0))})</td>"
+                f"<td>{int(metrics.get('elapsed_ms', 0))} ms</td></tr>"
+            )
+    wall_parts = [f"{html.escape(str(stage))}: {int(ms)} ms" for stage, ms in (report.stage_wall_ms or {}).items() if int(ms) > 0]
+    cost_section = ""
+    if cost_rows or wall_parts:
+        wall_line = (
+            f"<p>Stage wall-clock (disjoint phases): {' | '.join(wall_parts)}</p>"
+            if wall_parts
+            else ""
+        )
+        table_html = (
+            "<table><thead><tr><th>Stage</th><th>Model</th><th>Attempts / OK</th>"
+            "<th>Usage Reported / Missing</th><th>Tokens (Prompt / Completion)</th>"
+            "<th>Cumulative Request Time</th></tr></thead>"
+            f"<tbody>{''.join(cost_rows)}</tbody></table>"
+            if cost_rows
+            else ""
+        )
+        cost_section = f"<h2>Stage Cost &amp; Latency Breakdown</h2>{wall_line}{table_html}"
     outcome_account = "、".join(f"{name} {count}" for name, count in sorted(report.unit_outcomes.items())) or "none"
     page = f"""<!doctype html>
 <html lang="zh-CN">
@@ -254,7 +282,8 @@ def write_html_report(path: Path, report: TranslationReport, units: list[TextUni
   <p>Outcome account: {html.escape(outcome_account)}. A unit has exactly one outcome; intentional keeps and mechanism-locked identifiers are decisions, not missed translations.</p>
   <p>Text groups: {report.groups_completed} / {report.groups_total} | Failed groups: {report.failed_groups} | Reviewed: {report.reviewed_groups} | Review pending: {report.review_pending_groups} | Review corrections: {report.review_corrected}</p>
   <p>Planned calls: draft {report.planned_draft_calls} + review {report.planned_review_calls} | Seeded drafts: {report.seeded_drafts} | Actual API requests: {report.api_requests} | Rate-limit cooldowns: {report.rate_limit_cooldowns} | Checkpoints: {report.checkpointed_groups}</p>
-  <p>API-reported tokens: input {report.token_usage.get('prompt_tokens', 'unavailable')} | output {report.token_usage.get('completion_tokens', 'unavailable')} | cached input {report.token_usage.get('cached_tokens', 'unavailable')} | reasoning {report.token_usage.get('reasoning_tokens', 'unavailable')} | Requests reporting usage: {report.usage_reported_requests}. Cached and reasoning tokens are subsets; missing usage is not zero.</p>
+  <p>API-reported tokens: input {report.token_usage.get('prompt_tokens', 'unavailable')} | output {report.token_usage.get('completion_tokens', 'unavailable')} | cached input {report.token_usage.get('cached_tokens', 'unavailable')} | reasoning {report.token_usage.get('reasoning_tokens', 'unavailable')} | Requests reporting usage: {report.usage_reported_requests} | Missing usage: {report.usage_missing_requests}. Cached and reasoning tokens are subsets; missing usage is not zero.</p>
+  {cost_section}
   <p>Layout reflow groups: {report.layout_reflow_groups} | Spatial sign clusters: {report.spatial_sign_clusters} | Same-source unified: {report.consistency_unified}</p>
   <p>Native terminology: injected {report.terms_injected} | target present in accepted translation {report.terms_hit}. Zero means the provider carries terms in the prompt (chat mode) or no term matched the sent text.</p>
   <p>Filtered before AI: {html.escape(summarize_failure_counts(report.filtered_counts) or 'none')}</p>

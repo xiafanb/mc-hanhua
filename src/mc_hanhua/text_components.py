@@ -276,6 +276,15 @@ def component_document(value: str) -> Any | None:
     return parsed if isinstance(parsed, (dict, list)) else None
 
 
+def _node_obfuscated(node: dict[str, Any], inherited: bool) -> bool:
+    flag = node.get("obfuscated")
+    if isinstance(flag, bool):
+        return flag
+    if isinstance(flag, int) and flag in (0, 1):
+        return bool(flag)
+    return inherited
+
+
 def extract_component_texts(raw: str) -> list[tuple[str, str]]:
     """Visible text leaves of a JSON-encoded component, with inner pointers.
 
@@ -297,18 +306,22 @@ def extract_component_texts(raw: str) -> list[tuple[str, str]]:
         return []
     results: list[tuple[str, str]] = []
 
-    def walk(node: Any, pointer: str) -> None:
+    def walk(node: Any, pointer: str, obfuscated: bool = False) -> None:
         if isinstance(node, dict):
+            node_obfuscated = _node_obfuscated(node, obfuscated)
             for key, child in node.items():
                 child_pointer = f"{pointer}/{escape_pointer_part(str(key))}"
-                if key in TEXT_COMPONENT_KEYS or key in COMPONENT_RECURSIVE_KEYS:
-                    walk(child, child_pointer)
+                if key in TEXT_COMPONENT_KEYS:
+                    if not node_obfuscated:
+                        walk(child, child_pointer, False)
+                elif key in COMPONENT_RECURSIVE_KEYS:
+                    walk(child, child_pointer, node_obfuscated)
             return
         if isinstance(node, list):
             for index, child in enumerate(node):
-                walk(child, f"{pointer}/{index}")
+                walk(child, f"{pointer}/{index}", obfuscated)
             return
-        if isinstance(node, str):
+        if isinstance(node, str) and not obfuscated:
             results.append((pointer, node))
 
     walk(value, "")
@@ -456,13 +469,14 @@ def _extract_json_entries(
     # separates a mid-sentence article from a trailing UI marker.
     ordered_display: list[tuple[str, tuple[str, ...], str, bool]] = []
 
-    def walk(node: Any, pointer: str, skip_component_text: bool = False, keys: tuple[str, ...] = ()) -> None:
+    def walk(node: Any, pointer: str, skip_component_text: bool = False, keys: tuple[str, ...] = (), obfuscated: bool = False) -> None:
         if isinstance(node, dict):
+            node_obfuscated = _node_obfuscated(node, obfuscated)
             for key, child in node.items():
                 child_pointer = f"{pointer}/{escape_pointer_part(str(key))}"
                 child_keys = (*keys, str(key))
                 if key in TEXT_COMPONENT_KEYS and isinstance(child, str) and not skip_component_text:
-                    translatable = looks_translatable(child)
+                    translatable = (not node_obfuscated) and looks_translatable(child)
                     ordered_display.append((child_pointer, child_keys, child, translatable))
                     if translatable:
                         results.append(({"kind": "json", "pointer": child_pointer}, child))
@@ -484,17 +498,17 @@ def _extract_json_entries(
                             )
                         )
                 else:
-                    walk(child, child_pointer, False, child_keys)
+                    walk(child, child_pointer, False, child_keys, node_obfuscated)
         elif isinstance(node, list):
             for index, child in enumerate(node):
                 if isinstance(child, str) and not skip_component_text:
                     child_pointer = f"{pointer}/{index}"
-                    translatable = looks_translatable(child)
+                    translatable = (not obfuscated) and looks_translatable(child)
                     ordered_display.append((child_pointer, keys, child, translatable))
                     if translatable:
                         results.append(({"kind": "json", "pointer": child_pointer}, child))
                 else:
-                    walk(child, f"{pointer}/{index}", _is_speaker_name(node, index), keys)
+                    walk(child, f"{pointer}/{index}", _is_speaker_name(node, index), keys, obfuscated)
 
     walk(value, "")
     if fragment_candidates is not None:

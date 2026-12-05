@@ -48,3 +48,151 @@
   flex: 0 0 auto; padding: 1px 7px; border-radius: var(--r-tag); white-space: nowrap;
   background: var(--brand-soft); color: var(--brand-ink); font-size: 11px;
 }
+
+/* ── 方案 A（去啰嗦对齐版）执行卡 ──────────────────────────────────────── */
+.card-head-row {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+}
+.card-percent {
+  font-size: 16px; font-weight: 700; color: var(--brand-ink);
+  font-variant-numeric: tabular-nums; line-height: 1.2;
+}
+.card-percent.muted { color: var(--ink-4); font-weight: 600; }
+
+.progress-block { display: flex; flex-direction: column; gap: 6px; }
+.panel.left .progress { gap: 0; }
+.panel.left .progress .track { height: 6px; }
+
+/* 2 字等宽极简阶段条（无胶囊底色、无箭头、无对勾） */
+.panel.left .stages {
+  display: grid; grid-template-columns: repeat(5, 1fr); gap: 2px;
+  text-align: center; font-size: 11.5px; line-height: 1.45; color: var(--ink-4);
+  user-select: none;
+}
+.panel.left .stages span {
+  position: relative; padding-bottom: 4px; transition: color .15s;
+}
+.panel.left .stages span.done { color: var(--brand); font-weight: 500; }
+.panel.left .stages span.active { color: var(--ink); font-weight: 650; }
+.panel.left .stages span.active::after {
+  content: ""; position: absolute; left: 50%; bottom: 0; transform: translateX(-50%);
+  width: 18px; height: 2px; border-radius: 2px; background: var(--brand);
+}
+
+/* 3 列对齐轻量指标区（耗时 / 输入输出 / 费用） */
+.panel.left .card-metrics {
+  display: grid; grid-template-columns: 0.75fr 1.45fr 0.8fr; gap: 4px 6px;
+  padding: 7px 0 0; margin: 0; background: transparent; border-radius: 0;
+  border-top: 1px solid var(--line-soft);
+}
+.panel.left .card-metrics[data-cols="1"] { grid-template-columns: 1fr; }
+.panel.left .card-metrics[data-cols="2"] { grid-template-columns: 0.8fr 1.2fr; }
+.panel.left .card-metrics[hidden] { display: none; }
+.panel.left .card-metrics .m {
+  display: flex; flex-direction: column; gap: 1px; min-width: 0;
+}
+.panel.left .card-metrics .m:nth-child(2) {
+  padding-left: 8px; border-left: 1px solid var(--line-soft);
+}
+.panel.left .card-metrics[data-cols="3"] .m:nth-child(3) { align-items: flex-end; text-align: right; }
+.panel.left .card-metrics .m span {
+  font-size: 10.5px; line-height: 1.25; color: var(--ink-4); font-weight: 400;
+}
+.panel.left .card-metrics .m b {
+  font-size: 12px; line-height: 1.35; color: var(--ink-2); font-weight: 650;
+  font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+/* 未配置 API Key 轻提醒条（嵌入 #desc） */
+.card-desc .warn-tip {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 5px 8px; border-radius: var(--r-ctl);
+  background: var(--warn-soft); border: 1px solid var(--warn-line);
+  color: var(--warn); font-size: 11.5px; line-height: 1.4;
+}
+.card-desc .warn-tip button {
+  height: 22px; padding: 0 8px; font-size: 11px; flex: 0 0 auto;
+  border-color: var(--warn-line); color: var(--warn); background: #fff;
+}
+.card-desc .warn-tip button:hover:not(:disabled) {
+  background: var(--warn-soft); border-color: var(--warn); color: var(--warn);
+}
+
+/* 按钮语义变体与运行中隐藏不可点按钮 */
+.actions button[hidden] { display: none; }
+button.soft-brand {
+  background: var(--brand-soft); border-color: var(--brand-line);
+  color: var(--brand-ink); font-weight: 600;
+}
+button.soft-brand:hover:not(:disabled) { background: #deecd5; border-color: var(--brand); }
+button.danger-outline {
+  background: var(--danger-soft); border-color: var(--danger-line);
+  color: var(--danger); font-weight: 600;
+}
+button.danger-outline:hover:not(:disabled) {
+  background: #f9e4de; border-color: var(--danger); color: var(--danger);
+}
+
+/* 可点击统计卡与底部可点连接状态 */
+.panel.left .stat.clickable { cursor: pointer; transition: background .12s; }
+.panel.left .stat.clickable:hover { background: var(--fill); }
+.footer .conn-pill {
+  height: 22px; padding: 0 8px; border-radius: var(--r-tag);
+  border: 1px solid transparent; background: transparent;
+  font-size: 11.5px; color: var(--brand-ink); font-weight: 500;
+}
+.footer .conn-pill:hover:not(:disabled) {
+  background: var(--brand-soft); border-color: var(--brand-line); color: var(--brand-ink);
+}
+.footer .conn-pill.unconfigured {
+  color: var(--warn); background: var(--warn-soft); border-color: var(--warn-line);
+}
+.footer .conn-pill:disabled { opacity: .65; cursor: default; }
+
+/* ── 右栏：日志重点切换、复制按钮与分层高亮 ─────────────────────────────── */
+.toolbar { align-items: center; }
+.focus-toggle {
+  display: inline-flex; flex: 0 0 auto; padding: 2px; gap: 2px;
+  background: var(--fill-2); border-radius: var(--r-ctl);
+}
+.focus-toggle[hidden] { display: none; }
+.focus-toggle button {
+  height: 28px; padding: 0 10px; border: 0; border-radius: 5px;
+  background: transparent; color: var(--ink-3); font-size: 12px; font-weight: 500;
+}
+.focus-toggle button.active {
+  background: #fff; color: var(--brand-ink); font-weight: 650; box-shadow: var(--shadow-card);
+}
+.toolbar .copy-btn { flex: 0 0 auto; height: 34px; padding: 0 11px; font-size: 12px; }
+.toolbar .copy-btn[hidden] { display: none; }
+.toolbar select { width: 120px; }
+
+.log-row.kind-stage {
+  background: #f8fbf6; border-left: 3px solid var(--brand); padding-left: 8px;
+}
+.log-row.kind-stage .text { color: var(--ink); font-weight: 600; }
+.log-row.kind-warn {
+  background: #fffcf5; border-left: 3px solid #d49b2a; padding-left: 8px;
+}
+.log-row.kind-error {
+  background: var(--danger-soft); border-left: 3px solid var(--danger); padding-left: 8px;
+}
+.log-row.kind-detail { padding-top: 6px; padding-bottom: 6px; font-size: 12px; }
+.log-row.kind-detail .text { color: var(--ink-3); }
+.level.stage { background: var(--brand-soft); color: var(--brand-ink); }
+.level.detail { background: var(--fill-2); color: var(--ink-3); font-weight: 500; }
+
+/* 矮窗口保底（800×600）：隐藏阶段条并将 3 列指标退化为紧凑单行，确保左栏零溢出 */
+@media (max-height: 620px) {
+  .panel.left .stages { display: none; }
+  .panel.left .card-metrics {
+    display: flex; flex-wrap: nowrap; align-items: baseline; gap: 8px;
+    padding: 4px 0 0;
+  }
+  .panel.left .card-metrics .m {
+    flex-direction: row; align-items: baseline; gap: 3px;
+  }
+  .panel.left .card-metrics .m:nth-child(2) { padding-left: 0; border-left: 0; }
+  .panel.left .card-metrics .m span,
+  .panel.left .card-metrics .m b { font-size: 11px; }
+}

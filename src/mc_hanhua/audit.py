@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
@@ -52,8 +53,10 @@ from .nbt import (
     TAG_STRING,
     NbtTag,
     get_tag,
+    iter_region_raw_chunks,
+    parse_region_chunk_nbt,
     read_nbt_file,
-    read_region_chunks,
+    read_region_chunk,
 )
 from .policy import is_pure_numeric_literal, is_pure_numeric_or_enum_literal
 from .quality import clue_token_drift, container_display_risk
@@ -201,6 +204,15 @@ class AuditBaseline:
     #: bounded sample; the count is what decides.
     interaction_lines_skipped: list[str] = field(default_factory=list)
     interaction_lines_skipped_count: int = 0
+    # Compressed raw sector bytes ONLY for .mca chunks carrying scanned units.
+    # Avoids holding thousands of full Python NbtTag chunk trees in RAM while
+    # preserving exact non-text skeleton comparison for any modified chunk.
+    mca_chunk_raw: dict[tuple[str, int], bytes] = field(default_factory=dict)
+    # (rel_path, unit.locator) -> pre-write JSON string of each book container.
+    book_container_sources: dict[tuple[str, str], str] = field(default_factory=dict)
+
+
+_AUDIT_MCA_CHUNK_CACHE_LIMIT = 8
 
 
 @dataclass(slots=True)
@@ -222,6 +234,27 @@ def take_baseline(root: Path, scan_result: ScanResult) -> AuditBaseline:
     """Record parseability and book container structure before any write-back."""
 
     baseline = AuditBaseline()
+    writable_containers = _writable_container_keys(scan_result.text_units)
+    unit_mca_chunks: set[tuple[str, int]] = set()
+    book_units_by_chunk: dict[tuple[str, int], list[tuple[TextUnit, list[str | int]]]] = {}
+    for unit in scan_result.text_units:
+        if not unit.file_path.lower().endswith(".mca") or "!/" in unit.file_path:
+            continue
+        locator = structured_locator(unit)
+        if locator is None or locator.get("chunk") is None:
+            continue
+        try:
+            chunk_idx = int(str(locator.get("chunk")))
+        except (TypeError, ValueError):
+            continue
+        key = (unit.file_path, chunk_idx)
+        unit_mca_chunks.add(key)
+        if _book_unit_kind(unit) == "nbt":
+            nbt_path = _unit_nbt_path(unit)
+            if nbt_path is not None:
+                book_units_by_chunk.setdefault(key, []).append((unit, nbt_path))
+
+    verified_shas = getattr(scan_result, "verified_mca_chunk_sha", None) or {}
     for path in _iter_files(root):
         rel = path.relative_to(root).as_posix()
         suffix = path.suffix.lower()
@@ -239,10 +272,46 @@ def take_baseline(root: Path, scan_result: ScanResult) -> AuditBaseline:
                 continue
         elif suffix == ".mca":
             try:
-                for chunk in read_region_chunks(path):
-                    index = int(chunk["index"])
-                    baseline.mca_chunk_raw_sha[(rel, index)] = hashlib.sha256(bytes(chunk["raw"])).hexdigest()
-                    baseline.mca_chunk_docs[(rel, index)] = chunk["doc"].root
+                file_shas: dict[tuple[str, int], str] = {}
+                file_raws: dict[tuple[str, int], bytes] = {}
+                file_books: dict[tuple[str, str], object] = {}
+                file_book_sources: dict[tuple[str, str], str] = {}
+                for raw_info in iter_region_raw_chunks(path):
+                    index = int(raw_info["index"])
+                    raw_bytes = bytes(raw_info["raw"])
+                    sha = hashlib.sha256(raw_bytes).hexdigest()
+                    chunk_key = (rel, index)
+                    book_items = book_units_by_chunk.get(chunk_key)
+                    if book_items:
+                        doc_root = parse_region_chunk_nbt(raw_info).root
+                        for unit, nbt_path in book_items:
+                            try:
+                                tag = get_tag(doc_root, nbt_path)
+                            except (KeyError, TypeError, ValueError, IndexError):
+                                continue
+                            if tag.type_id != TAG_STRING:
+                                continue
+                            try:
+                                parsed = json.loads(tag.value)
+                            except json.JSONDecodeError:
+                                continue
+                            file_books[(unit.file_path, unit.locator)] = book_container_skeleton(
+                                parsed,
+                                nbt_path,
+                                writable_containers.get((unit.file_path, tuple(nbt_path)), frozenset()),
+                            )
+                            file_book_sources[(unit.file_path, unit.locator)] = tag.value
+                    elif verified_shas.get(chunk_key) != sha:
+                        # No cryptographic proof from scan(): validate decompression
+                        # and NBT structure now, then discard the tree immediately.
+                        parse_region_chunk_nbt(raw_info, skip_arrays=True)
+                    file_shas[chunk_key] = sha
+                    if chunk_key in unit_mca_chunks:
+                        file_raws[chunk_key] = raw_bytes
+                baseline.mca_chunk_raw_sha.update(file_shas)
+                baseline.mca_chunk_raw.update(file_raws)
+                baseline.book_containers.update(file_books)
+                baseline.book_container_sources.update(file_book_sources)
             except Exception:
                 continue
     for warning in scan_result.warnings:
@@ -295,9 +364,10 @@ def take_baseline(root: Path, scan_result: ScanResult) -> AuditBaseline:
         elif overflowed:
             _note_interaction_skip(baseline, rel)
 
-    writable_containers = _writable_container_keys(scan_result.text_units)
     for unit in scan_result.text_units:
         if _book_unit_kind(unit) != "nbt":
+            continue
+        if (unit.file_path, unit.locator) in baseline.book_containers:
             continue
         path = _unit_nbt_path(unit)
         if path is None:
@@ -317,6 +387,7 @@ def take_baseline(root: Path, scan_result: ScanResult) -> AuditBaseline:
             path,
             writable_containers.get((unit.file_path, tuple(path)), frozenset()),
         )
+        baseline.book_container_sources[(unit.file_path, unit.locator)] = tag.value
     return baseline
 
 
@@ -1003,11 +1074,14 @@ def _audit_book_containers(result: AuditResult, root: Path, baseline: AuditBasel
             continue
         if tag.type_id != TAG_STRING:
             continue
-        source_tag = _baseline_nbt_tag(baseline, unit, path)
-        if source_tag is None or source_tag.type_id != TAG_STRING:
-            continue
+        source_raw = baseline.book_container_sources.get((rel, locator_json))
+        if source_raw is None:
+            source_tag = _baseline_nbt_tag(baseline, unit, path)
+            if source_tag is None or source_tag.type_id != TAG_STRING:
+                continue
+            source_raw = source_tag.value
         try:
-            source_value = json.loads(source_tag.value)
+            source_value = json.loads(source_raw)
             output_value = json.loads(tag.value)
         except json.JSONDecodeError:
             result.issue("warning", "structure", rel, "书页 JSON 容器在写回后无法解析")
@@ -1057,18 +1131,29 @@ def _output_nbt_tag(root: Path, unit: TextUnit, path: list[str | int], cache: di
     file_path = root / unit.file_path
     try:
         if unit.file_path.lower().endswith(".mca"):
-            chunks = cache.get(unit.file_path)
-            if chunks is None:
-                chunks = read_region_chunks(file_path)
-                cache[unit.file_path] = chunks
             locator = structured_locator(unit)
             if locator is None:
                 return None
-            chunk_id = str(locator.get("chunk", ""))
-            for chunk in chunks:
-                if str(chunk["index"]) == chunk_id:
-                    return get_tag(chunk["doc"].root, path)
-            return None
+            chunk_idx = int(str(locator.get("chunk", "")))
+            entry = cache.get(unit.file_path)
+            chunk_cache: OrderedDict[int, NbtTag]
+            if isinstance(entry, OrderedDict):
+                chunk_cache = entry
+            else:
+                chunk_cache = OrderedDict()
+                cache[unit.file_path] = chunk_cache
+            chunk_root = chunk_cache.get(chunk_idx)
+            if chunk_root is not None:
+                chunk_cache.move_to_end(chunk_idx)
+            else:
+                chunk_obj = read_region_chunk(file_path, chunk_idx)
+                if chunk_obj is None:
+                    return None
+                chunk_root = chunk_obj["doc"].root
+                chunk_cache[chunk_idx] = chunk_root
+                while len(chunk_cache) > _AUDIT_MCA_CHUNK_CACHE_LIMIT:
+                    chunk_cache.popitem(last=False)
+            return get_tag(chunk_root, path)
         doc = cache.get(unit.file_path)
         if doc is None:
             doc = read_nbt_file(file_path).root
@@ -1425,26 +1510,63 @@ def _audit_mca_non_text(
             continue
         path = root / rel
         try:
-            chunks = read_region_chunks(path)
+            raw_chunks = list(iter_region_raw_chunks(path))
         except Exception as exc:
             issues.append(AuditIssue("error", "structure", rel, f"MCA 结构在写回后损坏：{exc}", {"exc": str(exc)}))
             continue
-        actual_raw = {int(chunk["index"]): hashlib.sha256(bytes(chunk["raw"])).hexdigest() for chunk in chunks}
-        actual_docs = {int(chunk["index"]): chunk["doc"].root for chunk in chunks}
+        actual_by_index = {int(chunk["index"]): chunk for chunk in raw_chunks}
         expected_indexes = {index for file_rel, index in baseline.mca_chunk_raw_sha if file_rel == rel}
-        if set(actual_raw) != expected_indexes:
+        if set(actual_by_index) != expected_indexes:
             issues.append(AuditIssue("error", "nbt", rel, "MCA chunk 集合变化", {"file": rel}))
             continue
+        file_allowed = allowed.get(rel, set())
         for index in expected_indexes:
+            actual_raw_info = actual_by_index[index]
+            actual_sha = hashlib.sha256(bytes(actual_raw_info["raw"])).hexdigest()
             expected_sha = baseline.mca_chunk_raw_sha[(rel, index)]
-            if actual_raw.get(index) == expected_sha:
+            if actual_sha == expected_sha:
                 continue
             expected_doc = baseline.mca_chunk_docs.get((rel, index))
-            actual_doc = actual_docs.get(index)
-            if expected_doc is None or actual_doc is None:
-                issues.append(AuditIssue("error", "nbt", rel, f"MCA chunk {index} 无法比较非文本语义", {"chunk": index}))
+            if expected_doc is None:
+                expected_raw = baseline.mca_chunk_raw.get((rel, index))
+                if expected_raw is None:
+                    issues.append(
+                        AuditIssue(
+                            "error",
+                            "nbt",
+                            rel,
+                            f"MCA chunk {index} 未在基线允许写回集合内却发生改写",
+                            {"chunk": index},
+                        )
+                    )
+                    continue
+                try:
+                    expected_doc = parse_region_chunk_nbt({"index": index, "raw": expected_raw}).root
+                except Exception as exc:
+                    issues.append(
+                        AuditIssue(
+                            "error",
+                            "nbt",
+                            rel,
+                            f"MCA chunk {index} 基线无法解析：{exc}",
+                            {"chunk": index},
+                        )
+                    )
+                    continue
+            try:
+                actual_doc = parse_region_chunk_nbt(actual_raw_info).root
+            except Exception as exc:
+                issues.append(
+                    AuditIssue(
+                        "error",
+                        "structure",
+                        rel,
+                        f"MCA chunk {index} 在写回后损坏：{exc}",
+                        {"chunk": index},
+                    )
+                )
                 continue
-            if _nbt_non_text_skeleton(expected_doc, "", allowed.get(rel, set())) != _nbt_non_text_skeleton(actual_doc, "", allowed.get(rel, set())):
+            if _nbt_non_text_skeleton(expected_doc, "", file_allowed) != _nbt_non_text_skeleton(actual_doc, "", file_allowed):
                 issues.append(
                     AuditIssue(
                         "error",

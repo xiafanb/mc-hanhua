@@ -30,7 +30,9 @@ from mc_hanhua.webui.present import (
     chinese_reason,
     completion_title,
     estimate_cost,
+    estimate_cost_breakdown,
     format_amount,
+    format_cost_breakdown_html,
     format_duration_ms,
     issue_count,
     metrics_texts,
@@ -39,6 +41,7 @@ from mc_hanhua.webui.present import (
     present_record,
     present_scan_result,
     queue_start_state,
+    stage_index_for,
     stats_from_progress,
     stats_from_report,
     unfinished_note,
@@ -166,6 +169,8 @@ class TaskController:
         self.status_title = "等待开始"
         self.status_desc = "选择输入资源后即可开始"
         self.stage_text = "准备 · 扫描 · 翻译与审校 · 写回审计 · 打包"
+        self.stage_index = -1
+        self._last_progress_stage = ""
         self.stats = {"scanned": 0, "groups": 0, "ai_passed": 0, "issues": 0}
         self.config = self.load_config()
         if "translate_npc" in self.config:
@@ -191,6 +196,11 @@ class TaskController:
         self.task_elapsed_ms = 0
         self.last_usage: dict[str, int] = {}
         self.last_usage_requests = 0
+        self.last_usage_missing_requests = 0
+        self.active_usage_run_id = ""
+        self.last_usage_seq = 0
+        self.last_usage_breakdown: dict[str, dict[str, dict[str, int]]] = {}
+        self.last_stage_wall_ms: dict[str, int] = {}
         # Batch totals across a queue session: every terminal task (complete,
         # blocked, failed) consumed tokens, so all three accumulate.
         self.session_totals: dict[str, float] = {"tasks": 0, "elapsed_ms": 0, "prompt_tokens": 0, "completion_tokens": 0, "cost": 0.0}
@@ -206,9 +216,18 @@ class TaskController:
         self.task_elapsed_ms = 0
         self.last_usage = {}
         self.last_usage_requests = 0
+        self.last_usage_missing_requests = 0
+        self.active_usage_run_id = ""
+        self.last_usage_seq = 0
+        self.last_usage_breakdown = {}
+        self.last_stage_wall_ms = {}
+        self.stage_index = 0
+        self._last_progress_stage = ""
         self.runtime_problems = []
         self._failure_seen = {}
         self._last_error_text = ""
+        self.stage_index = -1
+        self._last_progress_stage = ""
 
     def load_config(self) -> dict[str, Any]:
         try:
@@ -841,6 +860,62 @@ class TaskController:
     def mark_task_started(self) -> None:
         self.task_started_mono = time.monotonic()
         self.task_elapsed_ms = 0
+        self.last_usage = {}
+        self.last_usage_requests = 0
+        self.last_usage_missing_requests = 0
+        self.active_usage_run_id = ""
+        self.last_usage_seq = 0
+        self.last_usage_breakdown = {}
+        self.last_stage_wall_ms = {}
+        self.stage_index = 0
+        self._last_progress_stage = ""
+
+    def _absorb_usage_snapshot(
+        self,
+        *,
+        usage: dict[str, int] | None,
+        reported_requests: int = 0,
+        missing_requests: int = 0,
+        run_id: str = "",
+        seq: int = 0,
+        breakdown: dict[str, dict[str, dict[str, int]]] | None = None,
+        stage_wall_ms: dict[str, int] | None = None,
+        terminal: bool = False,
+    ) -> bool:
+        has_versioned = bool(run_id or seq > 0)
+        has_payload = bool(usage or breakdown or stage_wall_ms or reported_requests or missing_requests)
+        if not has_payload and not has_versioned:
+            return False
+        if run_id:
+            if not self.active_usage_run_id:
+                self.active_usage_run_id = run_id
+            elif run_id != self.active_usage_run_id:
+                if not terminal:
+                    return False
+                self.active_usage_run_id = run_id
+                self.last_usage_seq = 0
+        if self.last_usage_seq > 0:
+            if seq <= 0 or seq < self.last_usage_seq:
+                return False
+            if seq == self.last_usage_seq and not terminal:
+                return False
+        if seq > 0:
+            self.last_usage_seq = seq
+        if usage:
+            self.last_usage = dict(usage)
+            self.last_usage_requests = int(reported_requests or 0)
+        elif reported_requests:
+            self.last_usage_requests = int(reported_requests)
+        if has_versioned or missing_requests:
+            self.last_usage_missing_requests = int(missing_requests or 0)
+        if breakdown is not None and (breakdown or has_versioned):
+            self.last_usage_breakdown = {
+                str(st): {str(m): dict(v) for m, v in by_m.items()}
+                for st, by_m in breakdown.items()
+            }
+        if stage_wall_ms is not None and (stage_wall_ms or has_versioned):
+            self.last_stage_wall_ms = {str(st): int(ms) for st, ms in stage_wall_ms.items()}
+        return True
 
     def _freeze_elapsed(self) -> int:
         if self.task_started_mono is None:
@@ -927,12 +1002,13 @@ class TaskController:
         self._reload_manual_targets()
         self.state = "scanned"
         self.percent = 18
+        self.stage_index = 0
         scanned = len(getattr(result, "text_units", []) or [])
         self.stats = {"scanned": scanned, "groups": 0, "ai_passed": 0, "issues": issue_count(self.records)}
         self.status_title = "扫描完成"
         self.status_desc = f"扫描完成：{scanned} 条文本。" if scanned else "未找到可翻译文本。"
         self.busy = False
-        self._log(self.status_desc)
+        self._log(self.status_desc, kind="stage")
         return self.snapshot(ok=True, view="preview")
 
     def _reload_manual_targets(self) -> None:
@@ -967,48 +1043,40 @@ class TaskController:
         self.state = "failed" if self.input_path else "idle"
         self.status_title = "扫描失败"
         self.status_desc = message
-        self._log(f"扫描失败：{message}", level="error")
+        self._log(f"扫描失败：{message}", level="error", kind="stage")
         return self.snapshot(ok=False, error=message)
 
     def on_progress(self, event: ProgressEvent) -> dict[str, Any]:
         estimated = event.stage not in {"complete", "blocked", "failed"}
         self.percent = 99 if estimated and int(event.percent) >= 100 else max(0, min(100, int(event.percent)))
         self.status_title = STAGE_TITLES.get(event.stage, "正在处理")
+        next_stage = stage_index_for(self.state, event.stage, event.message)
+        if next_stage >= 0:
+            self.stage_index = next_stage
         detail: list[str] = []
-        if event.archives_discovered:
-            detail.append(f"数据包 {event.archive_index or 0} / {event.archives_discovered}")
         if event.local_groups_total:
-            detail.append(f"当前包 {event.local_groups_completed} / {event.local_groups_total} 组")
-        if event.groups_discovered or event.groups_done:
-            detail.append(f"全任务已发现 {event.groups_discovered or event.groups_total} 组，已完成 {event.groups_done} 组")
-        if event.in_flight or event.api_requests:
-            detail.append(f"请求进行中 {event.in_flight} · 已完成 {event.requests_completed or event.api_requests}")
+            detail.append(f"{event.local_groups_completed}/{event.local_groups_total} 组")
+        elif event.groups_discovered or event.groups_done:
+            detail.append(f"{event.groups_done}/{event.groups_discovered or event.groups_total} 组")
+        if event.current_file:
+            detail.append(str(event.current_file))
         if event.responded_requests and event.avg_response_ms:
-            detail.append(
-                f"服务端响应 最近 {event.last_attempt_ms} ms · 平均 {event.avg_response_ms} ms"
-                f"（{event.responded_requests} 次成功响应，不含本地重试等待）"
-            )
-        if event.token_usage:
-            usage = event.token_usage
-            self.last_usage = dict(usage)
-            self.last_usage_requests = int(event.usage_reported_requests or 0)
-            reasoning = usage.get("reasoning_tokens")
-            # DeepSeek bills thinking tokens inside completion; showing only
-            # "输出" makes a small visible completion look like the whole cost.
-            reasoning_text = f" · 其中思考 {reasoning}" if isinstance(reasoning, int) else ""
-            detail.append(
-                f"Token 输入 {usage.get('prompt_tokens', '未知')} · 输出 {usage.get('completion_tokens', '未知')}"
-                f"{reasoning_text}"
-                f"（{event.usage_reported_requests} 次请求有用量回报）"
-            )
+            detail.append(f"响应 {event.last_attempt_ms}ms（均 {event.avg_response_ms}ms）")
+        self._absorb_usage_snapshot(
+            usage=event.token_usage or None,
+            reported_requests=int(event.usage_reported_requests or 0),
+            missing_requests=int(getattr(event, "usage_missing_requests", 0) or 0),
+            run_id=str(getattr(event, "usage_run_id", "") or ""),
+            seq=int(getattr(event, "usage_seq", 0) or 0),
+            breakdown=getattr(event, "usage_breakdown", None),
+            stage_wall_ms=getattr(event, "stage_wall_ms", None),
+        )
         if event.failure_counts:
-            detail.append(f"失败统计 {summarize_failure_counts(event.failure_counts)}")
+            detail.append(f"失败 {summarize_failure_counts(event.failure_counts)}")
         if event.last_error:
-            detail.append(f"最近错误 {event.last_error}")
+            detail.append(f"错误 {event.last_error}")
         if event.waiting_reason:
             detail.append(event.waiting_reason)
-        if event.current_file:
-            detail.append(f"最近完成 {event.current_file}")
         # 2026-09-19 反馈：运行状态行与处理日志逐条重复，状态区只保留阶段标题、
         # 耗时/Token 指标行与进度条；停滞的服务（失败统计/最近错误）在日志行和
         # 运行期问题列表（徽标 + 问题审阅）中仍然可见。
@@ -1020,7 +1088,24 @@ class TaskController:
         self._absorb_runtime_problems(event)
         self.stats = stats_from_progress(event, self.records)
         self.stats.update(self._metrics_texts())
-        self._log(f"[{self.percent}%] {event.message}{' · ' + ' · '.join(detail) if detail else ''}")
+        msg_text = str(event.message or "")
+        is_glossary_msg = event.stage == "scan" and "术语" in msg_text
+        stage_key = f"{event.stage}:glossary" if is_glossary_msg else str(event.stage or "")
+        stage_changed = stage_key != self._last_progress_stage
+        self._last_progress_stage = stage_key
+        if event.last_error:
+            log_level, log_kind = "error", "milestone"
+        elif event.waiting_reason:
+            log_level, log_kind = "warn", "milestone"
+        elif stage_changed or "本图术语表：" in msg_text:
+            log_level, log_kind = "info", "stage"
+        else:
+            log_level, log_kind = "info", "detail"
+        self._log(
+            f"[{self.percent}%] {msg_text}{' · ' + ' · '.join(detail) if detail else ''}",
+            level=log_level,
+            kind=log_kind,
+        )
         return self.snapshot(ok=True, compact=True)
 
     def on_completed(self, report: TranslationReport) -> dict[str, Any]:
@@ -1029,12 +1114,20 @@ class TaskController:
         self.stop_requested = False
         self.resume_pending = False
         self.task_elapsed_ms = self._freeze_elapsed()
-        if getattr(report, "token_usage", None):
-            self.last_usage = dict(report.token_usage)
-            self.last_usage_requests = int(getattr(report, "usage_reported_requests", 0) or 0)
+        self._absorb_usage_snapshot(
+            usage=getattr(report, "token_usage", None) or None,
+            reported_requests=int(getattr(report, "usage_reported_requests", 0) or 0),
+            missing_requests=int(getattr(report, "usage_missing_requests", 0) or 0),
+            run_id=str(getattr(report, "usage_run_id", "") or ""),
+            seq=int(getattr(report, "usage_seq", 0) or 0),
+            breakdown=getattr(report, "usage_breakdown", None),
+            stage_wall_ms=getattr(report, "stage_wall_ms", None),
+            terminal=True,
+        )
         blocked = bool(report.audit_blocked or report.publication_status == "withheld")
         self.state = "blocked" if blocked else "complete"
         self.percent = 100 if not blocked else 99
+        self.stage_index = 3 if blocked else 5
         self.stats = stats_from_report(report, self.records)
         self.stats.update(self._metrics_texts())
         if blocked:
@@ -1043,7 +1136,7 @@ class TaskController:
             self.status_title = "待处理"
             self.status_desc = f"译文已暂存；发布被阻止。未发布包 {len(withheld)}，问题 {issue_count_value}。"
             self._remember_task("blocked")
-            self._log(self.status_desc, level="error")
+            self._log(self.status_desc, level="error", kind="stage")
             notify = self._terminal_notify("blocked", f"发布被阻止，问题 {issue_count_value} 个")
         else:
             # 安全发布与任务状态仍是 complete：这些单元没有写回不代表整包失败，
@@ -1054,7 +1147,11 @@ class TaskController:
             self.status_title = completion_title(report.scanned, unfinished)
             self.status_desc = f"输出：{report.output_path}" + (f"。{hint}。" if hint else "")
             self._remember_task("completed")
-            self._log(f"完成：{report.output_path}" + (f" · {hint}" if hint else ""))
+            tail_parts = [p for p in (self.stats.get("elapsed_text"), self.stats.get("cost_text"), hint) if p]
+            self._log(
+                f"完成：{report.output_path}" + (f" · {' · '.join(tail_parts)}" if tail_parts else ""),
+                kind="stage",
+            )
             self._log_passage_sentence(report)
             notify_detail = " · ".join(part for part in (f"输出 {report.output_path.name}", unfinished_note(unfinished)) if part)
             notify = self._terminal_notify("complete", notify_detail, title=self.status_title if unfinished else "")
@@ -1080,10 +1177,12 @@ class TaskController:
         self.task_elapsed_ms = self._freeze_elapsed()
         blocked = "审计阻断" in message or "发布被阻止" in message
         self.state = "blocked" if blocked else "failed"
+        if blocked:
+            self.stage_index = 3
         self.status_title = "待处理" if blocked else "处理失败"
         self.status_desc = "译文已暂存；发布被阻止。" if blocked else message
         self._remember_task(self.state)
-        self._log(f"错误：{message}", level="error")
+        self._log(f"错误：{message}", level="error", kind="stage")
         if log_path:
             self._log(f"诊断日志：{log_path}")
         kind = "blocked" if blocked else "failed"
@@ -1101,7 +1200,7 @@ class TaskController:
         self.status_desc = message
         self.stop_requested = False
         self._remember_task("paused")
-        self._log(message)
+        self._log(message, kind="stage")
         if log_path:
             self._log(f"诊断日志：{log_path}")
         return self.snapshot(ok=True, notify=self._terminal_notify("paused", message[:120]))
@@ -1178,10 +1277,12 @@ class TaskController:
         self.stats["issues"] = issue_count(records)
         if report.get("audit_blocked") or report.get("publication_status") == "withheld":
             self.state = "blocked"
+            self.stage_index = 3
             self.status_title = "待处理"
             withheld = [item.get("archive_id") for item in report.get("archive_results") or [] if isinstance(item, dict) and item.get("publication_status") == "withheld"]
             self.status_desc = f"译文已暂存；发布被阻止。未发布包 {len(withheld)}。"
         elif self.state == "complete":
+            self.stage_index = 5
             # 报告与完成事件的到达顺序不固定（重新审计、历史报告重载）。完成态已经
             # 成立时，重载的报告不能把「仍有 N 条未落盘」悄悄换回无条件的完成。
             unfinished = unfinished_units(report)
@@ -1267,17 +1368,35 @@ class TaskController:
             if metrics.get("cost_text"):
                 fields.append(str(metrics["cost_text"]))
             run_line = "<p>运行：{}。</p>".format(" · ".join(fields))
+        breakdown_data = getattr(report, "usage_breakdown", None) or self.last_usage_breakdown
+        wall_data = getattr(report, "stage_wall_ms", None) or self.last_stage_wall_ms
+        missing_count = int(getattr(report, "usage_missing_requests", 0) or self.last_usage_missing_requests or 0)
+        breakdown_html = format_cost_breakdown_html(
+            breakdown_data,
+            wall_data,
+            self.config.get("model_prices"),
+            usage_missing_requests=missing_count,
+        )
+        cost_summary = estimate_cost_breakdown(breakdown_data, self.config.get("model_prices"))
         hint = unfinished_review_hint(unfinished_units(report))
         unfinished_line = f"<p>{hint}。</p>" if hint else ""
         html = (
             f"<p>扫描 {report.scanned} · 已处理文本组 {report.groups_completed} · 已翻译文本 {report.units_translated}</p>"
             f"{run_line}"
+            f"{breakdown_html}"
             f"{unfinished_line}"
             f"<p>待处理问题 {self.stats.get('issues', 0)}。保存草稿不会改现有包；生成修订副本会重新审计并另存。</p>"
             f"<p>输出：{report.output_path}</p>"
         )
         detail = str(metrics.get("usage_detail") or "")
-        return {"ready": True, "html": html, "output": str(report.output_path), "usage_detail": detail}
+        return {
+            "ready": True,
+            "html": html,
+            "output": str(report.output_path),
+            "usage_detail": detail,
+            "cost_breakdown": cost_summary,
+            "stage_wall_ms": dict(wall_data or {}),
+        }
 
     def history_payload(self) -> list[dict[str, Any]]:
         items = []
@@ -1311,6 +1430,7 @@ class TaskController:
             has_input=self.input_path is not None,
             complete=self.state == "complete",
             has_queue=bool(self.queue),
+            has_output=bool(self.output_path or (self.last_report and self.last_report.output_path)),
         )
         buttons["queue_start"] = queue_start_state(
             self.state,
@@ -1326,6 +1446,7 @@ class TaskController:
             "status_desc": self.status_desc,
             "percent": self.percent,
             "stage_text": self.stage_text,
+            "stage_index": self.stage_index,
             "stats": self.stats,
             "buttons": buttons,
             "npc": self.translate_npc,
@@ -1390,9 +1511,18 @@ class TaskController:
         recent = [item for item in self.config.get("recent_tasks") or [] if isinstance(item, dict) and item.get("output") != entry["output"]]
         self.config["recent_tasks"] = [entry, *recent][:20]
 
-    def _log(self, text: str, level: str = "info", ref: str = "") -> None:
+    def _log(self, text: str, level: str = "info", ref: str = "", *, kind: str = "") -> None:
         text = self._public_error(text)
-        entry = {"id": uuid4().hex[:8], "text": text, "level": level, "time": datetime.now().strftime("%H:%M:%S")}
+        raw_level = str(level or "info").lower()
+        norm_level = "warn" if raw_level in {"warn", "warning"} else ("error" if raw_level == "error" else "info")
+        resolved_kind = kind or "milestone"
+        entry = {
+            "id": uuid4().hex[:8],
+            "text": text,
+            "level": norm_level,
+            "kind": resolved_kind,
+            "time": datetime.now().strftime("%H:%M:%S"),
+        }
         if ref:
             # ``ref`` links a log line to its runtime problem record so the
             # frontend can jump between the two views.

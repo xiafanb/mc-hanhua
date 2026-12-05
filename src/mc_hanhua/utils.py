@@ -102,9 +102,14 @@ def dump_json(path: Path, value: Any) -> None:
         f.write("\n")
 
 
+_JSON_SYNTAX_PREFIX_RE = re.compile(r'^(?:\s*\{\s*(?:\\)?"(?:text|extra|fallback)(?:\\)?"\s*:\s*(?:\\)?"(?:\\")?)+$')
+
+
 def looks_translatable(value: str) -> bool:
     stripped = value.strip()
     if len(stripped) < 2:
+        return False
+    if _JSON_SYNTAX_PREFIX_RE.fullmatch(stripped):
         return False
     if is_visual_glyph_art(stripped):
         return False

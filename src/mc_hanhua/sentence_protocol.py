@@ -243,6 +243,8 @@ def hint(group: TranslationGroup) -> str:
         + json.dumps(blocks(group)) + "\n"
         + ("这些编号的 segments 值必须为按原顺序逐段翻译的字符串数组，每个源段落对应一个非空元素；"
            "full 中用空行连接这些段落。编号及段落数=" + json.dumps(paragraphs) + "\n" if paragraphs else "")
+        + ("告示牌中文更紧凑时可自然排在前几槽、余槽填\"\"，不要将单个标点符号孤立留在末槽。\n"
+           if group.container_type == "sign" else "")
     )
 
 
@@ -264,7 +266,7 @@ def mask_book_figure(source: str) -> tuple[str, dict[str, str]]:
 
 
 def parse(
-    content: str, group: TranslationGroup, expected_full: list[str] | None = None, *, style_sources: dict | None = None
+    content: str, group: TranslationGroup, *, style_sources: dict | None = None
 ) -> dict[int, str] | None:
     """Reject missing/duplicate IDs and sentence/segment divergence atomically."""
     def unique(pairs):
@@ -291,10 +293,22 @@ def parse(
             segment = segments[key]
             count = len(book_paragraphs(unit.source_text)) if group.container_type == "book" else 0
             if count > 1:
-                if (not isinstance(segment, list) or len(segment) != count
-                        or any(not isinstance(part, str) or len(book_paragraphs(part)) != 1 for part in segment)):
+                if isinstance(segment, list):
+                    if (len(segment) != count
+                            or any(not isinstance(part, str) or len(book_paragraphs(part)) != 1 for part in segment)):
+                        return None
+                    segments[key] = "\n\n".join(part.strip() for part in segment)
+                elif isinstance(segment, str):
+                    if len(book_paragraphs(segment)) != count:
+                        return None
+                else:
                     return None
-                segments[key] = "\n\n".join(part.strip() for part in segment)
+            elif isinstance(segment, list):
+                if (group.container_type == "book" and len(segment) == 1
+                        and isinstance(segment[0], str) and len(book_paragraphs(segment[0])) == 1):
+                    segments[key] = segment[0]
+                else:
+                    return None
             elif not isinstance(segment, str):
                 return None
         runs = blocks(group)
@@ -304,9 +318,6 @@ def parse(
             return None
         def flat(s):
             return re.sub(r"\s+", "", s)
-        if expected_full is not None and (len(full) != len(expected_full) or
-                any(flat(a) != flat(b) for a, b in zip(full, expected_full, strict=True))):
-            return None
         if any(flat("".join(segments[str(i)] for i in run)) != flat(sentence)
                for run, sentence in zip(runs, full, strict=True)):
             return None
@@ -319,28 +330,6 @@ def reference_sources(group: TranslationGroup, masked: dict) -> list[str]:
     """Present sentences without original leaf boundaries to the first pass."""
     separator = " " if group.container_type in {"sign", "lore"} else ""
     return [separator.join(masked[group.units[i - 1].id][0] for i in run) for run in blocks(group)]
-
-
-def parse_reference(content: str, sources: list[str]) -> list[str] | None:
-    from .content_safety import candidate_content_reason
-    from .quality import structural_tokens_match
-    try:
-        def unique(pairs):
-            result = {}
-            for key, value in pairs:
-                if key in result:
-                    raise ValueError("duplicate key")
-                result[key] = value
-            return result
-        full = json.loads(content, object_pairs_hook=unique)["full"]
-        if not isinstance(full, list) or len(full) != len(sources):
-            return None
-        if any(not isinstance(t, str) or not t.strip() or not structural_tokens_match(s, t)
-               or candidate_content_reason(s, t) for s, t in zip(sources, full, strict=True)):
-            return None
-        return full
-    except (ValueError, TypeError, KeyError):
-        return None
 
 
 def content_reason(group: TranslationGroup, targets: dict[str, str]) -> str | None:
@@ -358,7 +347,7 @@ def content_reason(group: TranslationGroup, targets: dict[str, str]) -> str | No
             if reason:
                 return reason
         if re.search(r"[\u4e00-\u9fff]", target) and re.search(r"(?i)\b(not|nothing|never|without)\b", source):
-            if not re.search(r"不|没|未|无|勿|别|禁止|避免", target):
+            if not re.search(r"不|没|未|无|勿|别|禁止|严禁|切忌|避免|以免|免得|免于|防止|杜绝|并非|绝非", target):
                 return "instruction_negation"
     return None
 

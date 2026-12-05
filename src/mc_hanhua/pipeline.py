@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import zipfile
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
@@ -46,7 +47,7 @@ from .quality import (
 )
 from .reporting import write_html_report, write_json_report
 from .task_records import archive_fingerprint, atomic_write_json, task_input_fingerprint
-from .translator import STOPPED_MESSAGE, TranslationPaused, TranslatorProvider, translator_from_env
+from .translator import STOPPED_MESSAGE, RunCostLedger, TranslationPaused, TranslatorProvider, translator_from_env
 from .utils import UNREADABLE_TEXT_ERRORS, is_os_metadata_path, looks_like_chinese_translation, stable_id
 
 ProgressCallback = Callable[[ProgressEvent], None]
@@ -186,6 +187,21 @@ class TaskProgress:
         }
 
 
+def _ledger_snapshot(translator: object) -> dict[str, object]:
+    ledger = getattr(translator, "cost_ledger", None)
+    if isinstance(ledger, RunCostLedger):
+        return ledger.snapshot()
+    return {
+        "usage_run_id": "",
+        "usage_seq": 0,
+        "token_usage": dict(getattr(translator, "token_usage", {})),
+        "usage_reported_requests": int(getattr(translator, "usage_reported_requests", 0)),
+        "usage_missing_requests": 0,
+        "usage_breakdown": {},
+        "stage_wall_ms": {},
+    }
+
+
 def _report_progress_stats(report: TranslationReport) -> dict[str, object]:
     """Canonical counters for events emitted after the run (pack / save / complete).
 
@@ -212,6 +228,13 @@ def _report_progress_stats(report: TranslationReport) -> dict[str, object]:
         "skipped": report.skipped,
         "failure_counts": report.failure_counts,
         "retry_counts": report.retry_counts,
+        "token_usage": report.token_usage,
+        "usage_reported_requests": report.usage_reported_requests,
+        "usage_missing_requests": report.usage_missing_requests,
+        "usage_run_id": report.usage_run_id,
+        "usage_seq": report.usage_seq,
+        "usage_breakdown": report.usage_breakdown,
+        "stage_wall_ms": report.stage_wall_ms,
     }
 
 
@@ -476,6 +499,9 @@ def scan(
         result.commands.extend(getattr(plugin, "last_commands", []))
         result.warnings.extend(getattr(plugin, "last_warnings", []))
         result.infos.extend(getattr(plugin, "last_infos", []))
+        verified_shas = getattr(plugin, "last_verified_mca_chunk_sha", None)
+        if verified_shas:
+            result.verified_mca_chunk_sha.update(verified_shas)
         per_file = getattr(plugin, "last_filtered_counts", {})
         if per_file:
             result.file_filtered[path.relative_to(root).as_posix()] = dict(per_file)
@@ -1910,8 +1936,7 @@ def translate_units(
                 planned_review_calls=int(getattr(translator, "planned_review_calls", planned_review_calls)),
                 api_requests=int(getattr(translator, "api_requests", 0)),
                 in_flight=int(getattr(translator, "in_flight_requests", 0)),
-                token_usage=dict(getattr(translator, "token_usage", {})),
-                usage_reported_requests=int(getattr(translator, "usage_reported_requests", 0)),
+                **_ledger_snapshot(translator),
                 rate_limit_cooldowns=int(getattr(translator, "rate_limit_cooldowns", 0)),
                 checkpointed_groups=checkpointed_groups,
                 seeded_drafts=int(getattr(translator, "seeded_drafts", seeded_drafts)),
@@ -2693,8 +2718,7 @@ def _build_translation_report(
         planned_draft_calls=int(getattr(translator, "planned_draft_calls", 0)),
         planned_review_calls=int(getattr(translator, "planned_review_calls", 0)),
         api_requests=int(getattr(translator, "api_requests", 0)),
-        token_usage=dict(getattr(translator, "token_usage", {})),
-        usage_reported_requests=int(getattr(translator, "usage_reported_requests", 0)),
+        **_ledger_snapshot(translator),
         rate_limit_cooldowns=int(getattr(translator, "rate_limit_cooldowns", 0)),
         checkpointed_groups=int(getattr(translator, "checkpointed_groups", 0)),
         seeded_drafts=int(getattr(translator, "seeded_drafts", 0)),
@@ -2769,6 +2793,7 @@ def run_translation(
     _write_failure_log: bool = True,
     task_root: Path | None = None,
     task_id: str = "",
+    glossary_max_requests: int | None = None,
 ) -> TranslationReport:
     input_path = input_path.resolve()
     output_path = output_path.resolve()
@@ -2776,6 +2801,9 @@ def run_translation(
     event_sink: EventSink | None = None
     sink_token = None
     last_progress: ProgressEvent | None = None
+    bound_translator: object | None = None
+    previous_ledger: object | None = None
+    run_ledger = RunCostLedger(run_id=task_id or None)
     if progress_callback is not None:
         user_progress_callback = progress_callback
 
@@ -2816,6 +2844,10 @@ def run_translation(
         input_fingerprint = task_input_fingerprint(input_path)
         memory = TranslationMemory(memory_path, namespace=input_fingerprint)
         translator = translator or translator_from_env()
+        if hasattr(translator, "cost_ledger"):
+            bound_translator = translator
+            previous_ledger = getattr(translator, "cost_ledger", None)
+            translator.cost_ledger = run_ledger
         official_index = _resolve_official_terms(official_terms, official_terms_dir, official_terms_version)
         if official_index is not None and hasattr(translator, "official_terms"):
             translator.official_terms = official_index
@@ -2882,85 +2914,101 @@ def run_translation(
             from .auto_glossary import AUTO_GLOSSARY_FILENAME, build_auto_glossary
 
             _emit(progress_callback, "scan", "正在生成本图术语表", 19, current_file=str(working_root))
-            auto_entries, auto_stats = build_auto_glossary(
-                scan_result.text_units, glossary, translator,
-                memory_path.parent / "glossaries" / input_fingerprint / AUTO_GLOSSARY_FILENAME, input_fingerprint,
-            )
+            ag_started = time.monotonic()
+            try:
+                auto_entries, auto_stats = build_auto_glossary(
+                    scan_result.text_units, glossary, translator,
+                    memory_path.parent / "glossaries" / input_fingerprint / AUTO_GLOSSARY_FILENAME, input_fingerprint,
+                    max_requests=glossary_max_requests,
+                )
+            finally:
+                run_ledger.add_wall_ms("auto_glossary", int((time.monotonic() - ag_started) * 1000))
+            emit_event(stage="auto_glossary", extra=auto_stats)
             if auto_stats.get("source") == "failed":
-                raise TranslationPaused("自动术语表尚未生成成功，已停止正文翻译；重试会复用成功的术语请求。"
-                                        f"阶段：{auto_stats.get('reason', 'unknown')}")
+                message = auto_stats.get("pause_message") or (
+                    "自动术语表尚未生成成功，已停止正文翻译；重试会复用成功的术语请求。"
+                    f"阶段：{auto_stats.get('reason', 'unknown')}"
+                )
+                raise TranslationPaused(str(message))
             if auto_entries:
                 overrides = glossary.font_overrides
                 glossary = glossary.merge(Glossary(auto_entries))
                 glossary.font_overrides = overrides
-            emit_event(stage="auto_glossary", extra=auto_stats)
             _emit(progress_callback, "scan", f"本图术语表：{auto_stats.get('source')}，"
                   f"全局词形 {auto_stats.get('entries', 0)}，固定保留原文 {auto_stats.get('preserved', 0)}", 19,
-                  progress, scanned=len(scan_result.text_units))
-        translated, reused, skipped = translate_units(
-            [u for u in scan_result.text_units if not u.metadata.get("desktop_skip")],
-            glossary,
-            memory,
-            translator,
-            max_ai,
-            progress_callback=progress_callback,
-            scanned=len(scan_result.text_units),
-            seed_translations=combined_seeds,
-            cancel_event=cancel_event,
-            official_terms=official_index,
-            progress=progress,
-        )
+                  progress, scanned=len(scan_result.text_units), **_ledger_snapshot(translator))
+        body_started = time.monotonic()
+        try:
+            translated, reused, skipped = translate_units(
+                [u for u in scan_result.text_units if not u.metadata.get("desktop_skip")],
+                glossary,
+                memory,
+                translator,
+                max_ai,
+                progress_callback=progress_callback,
+                scanned=len(scan_result.text_units),
+                seed_translations=combined_seeds,
+                cancel_event=cancel_event,
+                official_terms=official_index,
+                progress=progress,
+            )
+        finally:
+            run_ledger.add_wall_ms("body_translation", int((time.monotonic() - body_started) * 1000))
         skipped += sum(bool(u.metadata.get("desktop_skip")) for u in scan_result.text_units)
         reused += sum(entry.keys_covered for entry in mod_coverage if entry.match_type == "full")
         member_reason = lambda unit, target: "official_term_conflict" if _reuse_conflicts_official(unit, target, official_index) else None  # noqa: E731
         sentence_stats: dict[str, object] = {"enabled": bool(passage_sentence)}
         sentence_outcomes: list[dict[str, object]] = []
         if passage_sentence:
-            # §3.14: D proposes whole-sentence translations for split passages
-            # of the root archive, after the per-component result (its fallback)
-            # and before B; the unified passage gate decides.
-            from .passage_sentence import load_name_config, propose_sentence_records, sentence_provider
+            passage_d_started = time.monotonic()
+            try:
+                # §3.14: D proposes whole-sentence translations for split passages
+                # of the root archive, after the per-component result (its fallback)
+                # and before B; the unified passage gate decides.
+                from .passage_sentence import load_name_config, propose_sentence_records, sentence_provider
 
-            names = load_name_config(passage_names) if passage_names else None
-            if names is not None and not names.applies_to(input_fingerprint):
-                raise ValueError(f"名称配置 {passage_names} 属于另一个输入版本，不能用于本任务。")
-            # A remembered D passage is only valid for the name config it was
-            # made with; any other one is forgotten and the passage re-proposed.
-            provider_tag = sentence_provider(names)
-            # A sentence record cannot outlive the effective scoped terms or
-            # the provider that proposed it. Raw request caching is separate.
-            sentence_context = json.dumps([
-                getattr(translator, "model", ""), getattr(translator, "base_url", ""),
-                [(entry.source, entry.target, entry.priority) for entry in glossary.entries],
-                [(unit.id, unit.metadata.get("glossary_context", "")) for unit in scan_result.text_units],
-            ], ensure_ascii=False)
-            provider_tag += ":" + hashlib.sha256(sentence_context.encode("utf-8")).hexdigest()[:16]
-            for _provider, record in remembered_sentence:
-                if record.get("provider") != provider_tag:
-                    memory.delete_passage(str(record.get("passage_id")))
-            remembered_sentence = [item for item in remembered_sentence if item[1].get("provider") == provider_tag]
-            from .passage_revisions import enforce_chains
+                names = load_name_config(passage_names) if passage_names else None
+                if names is not None and not names.applies_to(input_fingerprint):
+                    raise ValueError(f"名称配置 {passage_names} 属于另一个输入版本，不能用于本任务。")
+                # A remembered D passage is only valid for the name config it was
+                # made with; any other one is forgotten and the passage re-proposed.
+                provider_tag = sentence_provider(names)
+                # A sentence record cannot outlive the effective scoped terms or
+                # the provider that proposed it. Raw request caching is separate.
+                sentence_context = json.dumps([
+                    getattr(translator, "model", ""), getattr(translator, "base_url", ""),
+                    [(entry.source, entry.target, entry.priority) for entry in glossary.entries],
+                    [(unit.id, unit.metadata.get("glossary_context", "")) for unit in scan_result.text_units],
+                ], ensure_ascii=False)
+                provider_tag += ":" + hashlib.sha256(sentence_context.encode("utf-8")).hexdigest()[:16]
+                for _provider, record in remembered_sentence:
+                    if record.get("provider") != provider_tag:
+                        memory.delete_passage(str(record.get("passage_id")))
+                remembered_sentence = [item for item in remembered_sentence if item[1].get("provider") == provider_tag]
+                from .passage_revisions import enforce_chains
 
-            remembered_statuses = adopt_passage_revisions(
-                working_root, scan_result.text_units, remembered_sentence, member_reason=member_reason, blocked_keys=frozenset(manual_targets or {})
-            )
-            # A chain binds whole or not at all; a partly remembered chain is forgotten.
-            _mark_chain_rollbacks(remembered_statuses, enforce_chains(scan_result.text_units))
-            stale_memory_ids(memory, remembered_statuses, remembered_sentence)
-            passage_statuses.extend(remembered_statuses)
-            sentence_records, sentence_stats, sentence_outcomes = propose_sentence_records(
-                working_root, scan_result.text_units, scan_result.commands, translator, glossary, names, memory,
-                font_overrides=font_overrides, blocked_keys=frozenset(manual_targets or {}),
-                budget=max_ai, max_workers=int(getattr(translator, "max_workers", 4) or 4),
-            )
-            sentence_statuses = adopt_passage_revisions(
-                working_root, scan_result.text_units, [(provider_tag, r) for r in sentence_records],
-                member_reason=member_reason, blocked_keys=frozenset(manual_targets or {}),
-            )
-            _mark_chain_rollbacks(sentence_statuses, enforce_chains(scan_result.text_units))
-            passage_statuses.extend(sentence_statuses)
-            sentence_stats = {**sentence_stats, "adopted": sum(s["status"] == "adopted" for s in sentence_statuses),
-                              "adopted_from_memory": sum(s["status"] == "adopted" for s in remembered_statuses)}
+                remembered_statuses = adopt_passage_revisions(
+                    working_root, scan_result.text_units, remembered_sentence, member_reason=member_reason, blocked_keys=frozenset(manual_targets or {})
+                )
+                # A chain binds whole or not at all; a partly remembered chain is forgotten.
+                _mark_chain_rollbacks(remembered_statuses, enforce_chains(scan_result.text_units))
+                stale_memory_ids(memory, remembered_statuses, remembered_sentence)
+                passage_statuses.extend(remembered_statuses)
+                sentence_records, sentence_stats, sentence_outcomes = propose_sentence_records(
+                    working_root, scan_result.text_units, scan_result.commands, translator, glossary, names, memory,
+                    font_overrides=font_overrides, blocked_keys=frozenset(manual_targets or {}),
+                    budget=max_ai, max_workers=int(getattr(translator, "max_workers", 4) or 4),
+                )
+                sentence_statuses = adopt_passage_revisions(
+                    working_root, scan_result.text_units, [(provider_tag, r) for r in sentence_records],
+                    member_reason=member_reason, blocked_keys=frozenset(manual_targets or {}),
+                )
+                _mark_chain_rollbacks(sentence_statuses, enforce_chains(scan_result.text_units))
+                passage_statuses.extend(sentence_statuses)
+                sentence_stats = {**sentence_stats, "adopted": sum(s["status"] == "adopted" for s in sentence_statuses),
+                                  "adopted_from_memory": sum(s["status"] == "adopted" for s in remembered_statuses)}
+            finally:
+                run_ledger.add_wall_ms("passage_d", int((time.monotonic() - passage_d_started) * 1000))
         reflow_stats: dict[str, object] = {"enabled": bool(passage_reflow)}
         if passage_reflow:
             # §3.13: B proposes line-break moves for the final per-component
@@ -3009,26 +3057,31 @@ def run_translation(
         _evict_unpublished_candidates(memory, scan_result.text_units, blocked=audit_result.blocked)
         completed_groups = int(getattr(translator, "groups_completed", 0))
         remaining_ai = None if max_ai is None else max(0, max_ai - completed_groups)
-        nested_units, nested_translated, nested_reused, nested_skipped, nested_warnings, nested_filtered_counts, nested_mod_coverage, nested_archive_results, nested_filtered_details, nested_blocked = _process_nested_archives(
-            working_root,
-            glossary,
-            memory,
-            translator,
-            registry,
-            remaining_ai,
-            progress,
-            mod_assets=library,
-            seed_translations=combined_seeds,
-            progress_callback=progress_callback,
-            cancel_event=cancel_event,
-            official_terms=official_index,
-            skip_unit_keys=skip_unit_keys,
-            manual_targets=manual_targets,
-            reviewed_keep_keys=reviewed_keep_keys,
-            translate_npc=translate_npc,
-            task_root=task_root or (working_root / ".mc-hanhua"),
-            input_fingerprint=input_fingerprint,
-        )
+        nested_started = time.monotonic()
+        try:
+            nested_units, nested_translated, nested_reused, nested_skipped, nested_warnings, nested_filtered_counts, nested_mod_coverage, nested_archive_results, nested_filtered_details, nested_blocked = _process_nested_archives(
+                working_root,
+                glossary,
+                memory,
+                translator,
+                registry,
+                remaining_ai,
+                progress,
+                mod_assets=library,
+                seed_translations=combined_seeds,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
+                official_terms=official_index,
+                skip_unit_keys=skip_unit_keys,
+                manual_targets=manual_targets,
+                reviewed_keep_keys=reviewed_keep_keys,
+                translate_npc=translate_npc,
+                task_root=task_root or (working_root / ".mc-hanhua"),
+                input_fingerprint=input_fingerprint,
+            )
+        finally:
+            if progress.archives_discovered > 0:
+                run_ledger.add_wall_ms("nested_archives", int((time.monotonic() - nested_started) * 1000))
         all_units = [*scan_result.text_units, *nested_units]
         if manual_targets:
             from .task_records import unit_key
@@ -3171,6 +3224,11 @@ def run_translation(
             api_requests=report.api_requests,
             token_usage=report.token_usage,
             usage_reported_requests=report.usage_reported_requests,
+            usage_missing_requests=report.usage_missing_requests,
+            usage_run_id=report.usage_run_id,
+            usage_seq=report.usage_seq,
+            usage_breakdown=report.usage_breakdown,
+            stage_wall_ms=report.stage_wall_ms,
             rate_limit_cooldowns=report.rate_limit_cooldowns,
             checkpointed_groups=report.checkpointed_groups,
             seeded_drafts=report.seeded_drafts,
@@ -3220,6 +3278,8 @@ def run_translation(
         )
         raise
     finally:
+        if bound_translator is not None:
+            bound_translator.cost_ledger = previous_ledger
         if sink_token is not None:
             reset_current_sink(sink_token)
         if memory is not None:

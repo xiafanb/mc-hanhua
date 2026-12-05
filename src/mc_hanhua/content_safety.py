@@ -25,7 +25,7 @@ _NEGATIVE_ACTION = re.compile(
     r"(?:press|click|push|pull|open|close|break|destroy|place|enter|leave|use|touch|activate)\b",
     re.IGNORECASE,
 )
-_CHINESE_NEGATIVE = re.compile(r"不|勿|别|禁止|切忌|避免|无需|不能")
+_CHINESE_NEGATIVE = re.compile(r"不|勿|别|禁止|严禁|切忌|避免|以免|免得|免于|防止|杜绝|无需|不能|并非|绝非")
 _CONSONANT_RUN = re.compile(r"[B-DF-HJ-NP-TV-Z]{5,}")
 _PARAGRAPH_BREAK = re.compile(r"\r?\n(?:[ \t]*\r?\n)+")
 _FIGURE_ROW = re.compile(r"[ \t\[\]{}()/\\|+_=.<>\-Xx\u2500-\u257f\u23af]+")

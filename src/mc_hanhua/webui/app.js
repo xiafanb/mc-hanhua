@@ -6,9 +6,12 @@ const ACTIVE_STATES = ["idle", "ready", "scanned", "scanning", "translating", "s
 const CHAT_DEFAULT_URL = "https://token-plan-cn.xiaomimimo.com/v1";
 const QWEN_MT_DEFAULT_URL = "https://你的WorkspaceId.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
 // 日志级别徽标：三个配色都定义在 design-base.css（.level.info|warn|error）。
-const LOG_BADGES = {info: "INFO", warning: "WARN", error: "ERROR"};
+const LOG_BADGES = {info: "INFO", warn: "WARN", error: "ERROR"};
+const STAGE_LABELS = ["扫描", "术语", "翻译", "审计", "打包"];
 const ui = {
   mode: "logs",
+  logFocus: "key",
+  searchByTab: {logs: "", preview: "", review: ""},
   records: [],
   runtimeProblems: [],
   logs: [],
@@ -195,7 +198,10 @@ function restoreScroll() {
 }
 function tab(name) {
   rememberScroll();
+  if (ui.searchByTab) ui.searchByTab[ui.mode] = $("search").value;
   ui.mode = name;
+  if (ui.searchByTab) $("search").value = ui.searchByTab[name] || "";
+  $("search").placeholder = name === "logs" ? "搜索日志内容…" : "搜索原文、译文或原因…";
   document.querySelectorAll(".tabs button[data-tab]").forEach((button) => {
     const active = button.dataset.tab === name;
     button.classList.toggle("active", active);
@@ -215,24 +221,43 @@ function call(command, payload) {
     if (typeof reply === "string" && reply) applySnapshot(JSON.parse(reply));
   });
 }
-// 指标行：设计稿把它做成 2×2 的小格（标签在上、数值在下）。后端给的是三段
-// 文案（耗时/用量/花费），用量里的「输入 …，输出 …」拆成两格正好四格。
-// 指标行是**单行文字**（2026-09-21 用户反馈：2×2 格子装三个数字又高又空）。
-// 输入/输出合并成一条，币种符号跟数字一起写，保证一行放得下、不折行——折行会
-// 把执行卡撑高，就回到旧问题了。
+// 指标行：三列对齐小数字（耗时 / 输入输出 / 费用），完整 raw token 留在 tooltip
+// （usage_detail）与质量摘要；矮窗口（max-height: 620px）下退化为紧凑单行。
 function metricParts(stats) {
   const parts = [];
-  if (stats.elapsed_text) parts.push({label: "耗时", value: String(stats.elapsed_text)});
+  if (stats.elapsed_text) {
+    parts.push({label: "耗时", value: String(stats.elapsed_text).replace(/\s+秒$/, "s")});
+  }
   if (stats.usage_text) {
     const segs = String(stats.usage_text).split(/[，,]/).map((s) => s.trim()).filter(Boolean);
     if (segs.length === 2) {
-      parts.push({label: "Token", value: segs[0].replace(/^输入\s*/, "") + " / " + segs[1].replace(/^输出\s*/, "")});
+      parts.push({
+        label: "输入 / 输出",
+        value: segs[0].replace(/^输入\s*/, "").replace(/\s+万$/, "万") + " / " + segs[1].replace(/^输出\s*/, "").replace(/\s+万$/, "万"),
+      });
     } else {
       parts.push({label: "Token", value: segs.join(" · ")});
     }
   }
-  if (stats.cost_text) parts.push({label: "费用", value: String(stats.cost_text).replace(/^预计花费\s*/, "")});
+  if (stats.cost_text) {
+    const raw = String(stats.cost_text).replace(/^预计花费\s*/, "");
+    parts.push({label: "费用", value: raw.replace(/^([\d.]+)\s*元$/, "¥$1")});
+  }
   return parts;
+}
+function renderStageRail(stageIndex, state) {
+  const el = $("stages");
+  if (!el) return;
+  const labels = ["扫描", "术语", "翻译", "审计", "打包"];
+  const idx = typeof stageIndex === "number" ? stageIndex : -1;
+  const allDone = state === "complete" || idx >= labels.length;
+  el.innerHTML = labels.map((name, i) => {
+    let cls = "";
+    if (allDone) cls = "done";
+    else if (state === "scanned") cls = i === 0 ? "done" : "";
+    else if (idx >= 0) cls = i < idx ? "done" : (i === idx ? "active" : "");
+    return "<span" + (cls ? " class=\"" + cls + "\"" : "") + ">" + name + "</span>";
+  }).join("");
 }
 function applySnapshot(data) {
   if (!data) return;
@@ -283,13 +308,25 @@ function applySnapshot(data) {
   $("inputDetail").title = data.input_detail || $("inputDetail").textContent;
   $("out").value = data.output_path || "";
   $("status").textContent = data.status_title || "等待开始";
-  $("desc").textContent = data.busy ? "" : (data.status_desc || "");
+  const connection = data.connection || {};
+  const showKeyTip = !data.busy && data.connection && data.connection.has_api_key === false
+    && (data.state === "idle" || data.state === "ready");
+  if (showKeyTip) {
+    $("desc").innerHTML = "<span class=\"warn-tip\"><span>未配置 API Key，仅使用本地词库</span><button type=\"button\" id=\"descGoConn\">去配置</button></span>";
+  } else {
+    $("desc").textContent = data.busy ? "" : (data.status_desc || "");
+  }
   $("desc").title = data.status_desc || "";
   $("taskState").textContent = data.status_title || "等待开始";
   $("taskState").title = data.stage_text || data.status_desc || "";
-  const connection = data.connection || {};
-  $("connectionState").textContent = connection.has_api_key ? "API 已配置 · " + (connection.model || "未指定模型") : "本地词库模式";
-  $("connectionState").title = connection.has_api_key ? "配置已保存；实际请求状态请查看处理日志。" : "未使用 API Key";
+  $("connectionState").textContent = connection.has_api_key
+    ? "API 已配置 · " + (connection.model || "未指定模型")
+    : "本地词库模式 · 点击配置";
+  $("connectionState").title = connection.has_api_key
+    ? "点击修改连接配置；实际请求状态请查看处理日志。"
+    : "当前未使用 API Key，点击打开连接控制";
+  $("connectionState").disabled = !!data.busy;
+  $("connectionState").classList.toggle("unconfigured", !connection.has_api_key);
   document.querySelector(".progress").setAttribute("aria-valuenow", String(data.percent || 0));
   $("choose").disabled = !!data.busy;
   $("changeOut").disabled = !!data.busy;
@@ -298,6 +335,8 @@ function applySnapshot(data) {
   $("openConnection").disabled = !!data.busy;
   $("fill").style.width = (data.percent || 0) + "%";
   $("percent").textContent = (data.percent || 0) + "%";
+  $("percent").classList.toggle("muted", !data.percent);
+  renderStageRail(typeof data.stage_index === "number" ? data.stage_index : -1, data.state || "");
   $("count").textContent = String((data.stats || {}).scanned || 0);
   $("groups").textContent = String((data.stats || {}).groups || 0);
   $("passed").textContent = String((data.stats || {}).ai_passed || 0);
@@ -309,6 +348,7 @@ function applySnapshot(data) {
   ui.lastIssues = issues;
   const stats = data.stats || {};
   const parts = metricParts(stats);
+  $("metrics").setAttribute("data-cols", String(parts.length || 1));
   $("metrics").innerHTML = parts.map((m) => "<span class=\"m\"><span>" + esc(m.label) + "</span><b>" + esc(m.value) + "</b></span>").join("");
   $("metrics").hidden = !parts.length;
   $("metrics").title = stats.usage_detail || "";
@@ -356,10 +396,14 @@ function applySnapshot(data) {
   }
   document.body.classList.toggle("maximized", !!data.window_maximized);
   const buttons = data.buttons || {};
+  $("scan").hidden = !!data.busy;
   $("scan").disabled = buttons.scan === "disabled";
+  $("scan").textContent = buttons.scan_label || "扫描预览";
+  $("scan").classList.toggle("soft-brand", buttons.scan_action === "open_output");
   $("run").disabled = buttons.run === "disabled";
   $("run").textContent = buttons.run_label || "开始汉化";
   $("run").classList.toggle("primary", buttons.run !== "stop");
+  $("run").classList.toggle("danger-outline", buttons.run === "stop");
   if (data.view) tab(data.view);
   // Terminal outcomes never raise an in-app banner: the status line, the log,
   // the problem review and the Windows notification all carry the same news,
@@ -393,29 +437,80 @@ function filteredRecords() {
     return blob.includes(query);
   });
 }
-function renderLogs() {
+function logKind(item) {
+  if (!item || typeof item !== "object") return "milestone";
+  return String(item.kind || "milestone").toLowerCase();
+}
+function visibleLogData() {
   const query = $("search").value.toLowerCase();
   const level = $("logLevel").value;
-  const logs = ui.logs.filter((item) => (level === "all" || logLevel(item) === level)
-    && (!query || String(item.text || item).toLowerCase().includes(query)));
-  $("recordCount").textContent = "显示 " + logs.length + " / " + ui.logs.length + " 条日志";
-  if (!logs.length) {
-    $("content").innerHTML = ui.logs.length
-      ? "<div class=\"empty\">没有匹配的日志，请调整关键词或级别。</div>"
+  const base = ui.logs.filter((item) => {
+    const lvl = logLevel(item);
+    const kind = logKind(item);
+    if (level === "stage" && kind !== "stage") return false;
+    if ((level === "info" || level === "warn" || level === "error") && lvl !== level) return false;
+    if (query && !String(item.text || item).toLowerCase().includes(query)) return false;
+    return true;
+  });
+  const visible = ui.logFocus === "key"
+    ? base.filter((item) => !(logKind(item) === "detail" && logLevel(item) === "info"))
+    : base;
+  return {total: ui.logs.length, matched: base.length, visible, folded: base.length - visible.length};
+}
+function logBadgeMeta(item) {
+  const level = logLevel(item);
+  const kind = logKind(item);
+  if (level === "error") return {cls: "error", label: LOG_BADGES.error, rowCls: "kind-error"};
+  if (level === "warn") return {cls: "warn", label: LOG_BADGES.warn, rowCls: "kind-warn"};
+  if (kind === "stage") return {cls: "stage", label: "阶段", rowCls: "kind-stage"};
+  if (kind === "detail") return {cls: "detail", label: "明细", rowCls: "kind-detail"};
+  return {cls: "info", label: LOG_BADGES.info, rowCls: ""};
+}
+function copyVisibleLogs() {
+  const {visible} = visibleLogData();
+  if (!visible.length) {
+    note("当前没有可复制的日志");
+    return;
+  }
+  const text = visible.map((item) => {
+    const badge = logBadgeMeta(item).label;
+    const t = item.time ? item.time + " " : "";
+    return t + "[" + badge + "] " + String(item.text || item);
+  }).join("\n");
+  const okToast = "已复制 " + visible.length + " 条日志";
+  if (ui.backend && typeof ui.backend.call === "function") {
+    call("copy_text", {text, toast: okToast});
+    return;
+  }
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    navigator.clipboard.writeText(text).then(() => note(okToast), () => note("剪贴板写入失败"));
+  } else {
+    note("剪贴板不可用");
+  }
+}
+function renderLogs() {
+  const {total, visible, folded} = visibleLogData();
+  $("recordCount").textContent = "显示 " + visible.length + " / " + total + " 条日志"
+    + (folded > 0 ? "（已折叠 " + folded + " 条逐组明细）" : "");
+  if (!visible.length) {
+    $("content").innerHTML = total
+      ? (folded > 0
+          ? "<div class=\"empty\">当前筛选仅有 " + folded + " 条逐组明细，可切换「全部明细」查看。</div>"
+          : "<div class=\"empty\">没有匹配的日志，请调整关键词或级别。</div>")
       : "<div class=\"empty\">选择资源后，这里显示任务阶段与处理结果。<br>日志可以搜索，任务可以停止与继续。</div>";
     return;
   }
   $("content").innerHTML = "<div class=\"records-head\"><span>时间</span><span>级别</span><span>处理内容</span></div>"
-    + logs.map((item) => {
-      const level = logLevel(item);
-      return "<div class=\"log-row\" data-log-id=\"" + esc(item.id || "") + "\""
+    + visible.map((item) => {
+      const meta = logBadgeMeta(item);
+      return "<div class=\"log-row" + (meta.rowCls ? " " + meta.rowCls : "") + "\" data-log-id=\"" + esc(item.id || "") + "\""
         + (item.ref ? " data-ref=\"" + esc(item.ref) + "\"" : "") + "><time>" + esc(item.time || "")
-        + "</time><span><span class=\"level " + level + "\">" + LOG_BADGES[level] + "</span></span>"
+        + "</time><span><span class=\"level " + meta.cls + "\">" + meta.label + "</span></span>"
         + "<span class=\"text\">" + esc(item.text || item) + "</span></div>";
     }).join("");
 }
 function logLevel(item) {
-  const level = String(item.level || "info").toLowerCase();
+  const level = String((item && item.level) || "info").toLowerCase();
   return level === "warn" || level === "warning" ? "warn" : level === "error" ? "error" : "info";
 }
 function renderCards() {
@@ -469,10 +564,13 @@ function renderCards() {
   }).join("");
 }
 function render() {
-  $("logLevel").hidden = ui.mode !== "logs";
-  $("followLabel").hidden = ui.mode !== "logs";
-  $("filter").hidden = ui.mode === "logs";
-  if (ui.mode === "logs") renderLogs();
+  const isLogs = ui.mode === "logs";
+  $("logFocusToggle").hidden = !isLogs;
+  $("logLevel").hidden = !isLogs;
+  $("copyLogs").hidden = !isLogs;
+  $("followLabel").hidden = !isLogs;
+  $("filter").hidden = isLogs;
+  if (isLogs) renderLogs();
   else renderCards();
 }
 function maybeLoadMore() {
@@ -505,7 +603,22 @@ document.addEventListener("click", (event) => {
   }
   if (event.target.id === "modeSingle") { setTaskView("single"); return; }
   if (event.target.id === "modeQueue") { setTaskView("queue"); return; }
-  if (event.target.id === "openConnection") { $("connection").showModal(); renderProviderHint(); $("connUrl").focus(); return; }
+  const focusBtn = event.target.closest("#logFocusToggle button[data-focus]");
+  if (focusBtn) {
+    ui.logFocus = focusBtn.dataset.focus === "all" ? "all" : "key";
+    document.querySelectorAll("#logFocusToggle button[data-focus]").forEach((btn) => {
+      btn.classList.toggle("active", btn === focusBtn);
+    });
+    render();
+    return;
+  }
+  if (event.target.id === "copyLogs") { copyVisibleLogs(); return; }
+  const jumpStat = event.target.closest(".stat[data-jump-tab]");
+  if (jumpStat) { tab(jumpStat.dataset.jumpTab); return; }
+  if (event.target.id === "openConnection" || event.target.id === "connectionState" || event.target.id === "descGoConn") {
+    if (ui.snapshot && ui.snapshot.busy) return;
+    $("connection").showModal(); renderProviderHint(); $("connUrl").focus(); return;
+  }
   if (event.target.id === "fetchModels") {
     $("fetchModels").disabled = true;
     $("modelStatus").textContent = "正在拉取可用模型…";
@@ -541,7 +654,13 @@ document.addEventListener("click", (event) => {
   if (event.target.id === "startQueue") { call("start_next", {}); return; }
   if (event.target.id === "bannerClose") { hideBanner(); return; }
   if (event.target.id === "changeOut") { call("choose_output", {current: $("out").value}); $("out").focus(); return; }
-  if (event.target.id === "scan") { call("scan", {}); if (ui.fixture) window.applyFixture && window.applyFixture("scanned"); return; }
+  if (event.target.id === "scan") {
+    const scanAction = ((ui.snapshot && ui.snapshot.buttons) || {}).scan_action || "scan";
+    if (scanAction === "open_output") { call("open_output_dir", {}); return; }
+    call("scan", {});
+    if (ui.fixture) window.applyFixture && window.applyFixture("scanned");
+    return;
+  }
   if (event.target.id === "run") {
     // 按动作令牌分发，不按按钮文案：文案是给用户看的，改成同义说法不该改变
     // 行为；"queue" 是完成态下还有排队项时唯一的启动入口（不自动开跑）。
@@ -589,7 +708,12 @@ document.addEventListener("toggle", (event) => {
   if (details.open) ui.openIds.add(id); else ui.openIds.delete(id);
 }, true);
 document.addEventListener("input", (event) => {
-  if (event.target.id === "search") { ui.loadedCount = PAGE_SIZE; render(); return; }
+  if (event.target.id === "search") {
+    if (ui.searchByTab) ui.searchByTab[ui.mode] = event.target.value;
+    ui.loadedCount = PAGE_SIZE;
+    render();
+    return;
+  }
   if (event.target.dataset && event.target.dataset.draft) ui.drafts[event.target.dataset.draft] = event.target.value;
 });
 $("filter").addEventListener("change", () => { ui.loadedCount = PAGE_SIZE; render(); });
@@ -680,6 +804,11 @@ window.applyFixture = function applyFixture(name) {
   ui.openIds.clear();
   ui.drafts = {};
   ui.editing = {};
+  ui.searchByTab = {logs: "", preview: "", review: ""};
+  ui.logFocus = "key";
+  document.querySelectorAll("#logFocusToggle button[data-focus]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.focus === "key");
+  });
   ui.lastIssues = -1;
   $("metrics").hidden = true;
   applyDropState("idle", "");
@@ -693,11 +822,15 @@ window.applyFixture = function applyFixture(name) {
     {id:"5",source:"Trader_01",target:"Trader_01",type:"unknown",role:"未知身份名",why:"含数字与下划线，疑似标识符；保留原文，等待确认。",path:"实体 / CustomName",full_path:"实体 / CustomName",locator:"CustomName",tag:"保留待确认",editable:false,issue:true,preference_keep:false}
   ];
   $("connection").close(); $("historyDialog").close(); $("summaryDialog").close(); $("prefsDialog").close();
-  $("npc").checked = true; $("search").value = ""; $("filter").value = "all";
-  $("scan").disabled = true; $("run").disabled = true; $("run").textContent = "开始汉化"; $("run").classList.add("primary");
+  $("npc").checked = true; $("search").value = ""; $("filter").value = "all"; $("logLevel").value = "all";
+  $("scan").hidden = false; $("scan").disabled = true; $("scan").textContent = "扫描预览"; $("scan").classList.remove("soft-brand");
+  $("run").disabled = true; $("run").textContent = "开始汉化"; $("run").classList.add("primary"); $("run").classList.remove("danger-outline");
+  $("connectionState").disabled = false; $("connectionState").classList.remove("unconfigured");
   $("filename").textContent = "拖拽文件至此处，或点击选择"; $("out").value = ""; $("status").textContent = "等待开始";
   $("desc").textContent = "选择输入资源后即可开始"; $("count").textContent = "0"; $("groups").textContent = "0";
   $("passed").textContent = "0"; $("issues").textContent = "0"; $("badge").textContent = "(0)"; $("fill").style.width = "0%"; $("percent").textContent = "0%";
+  $("percent").classList.add("muted");
+  renderStageRail(-1, "idle");
   ui.mode = "logs";
   if (name === "initial") { setTaskView("single"); render(); return name; }
   // 翻译中夹具：指标行可见（执行卡比空闲态高一截）——这是输出行被压住的那个
@@ -706,15 +839,20 @@ window.applyFixture = function applyFixture(name) {
   if (name === "translating") {
     applySnapshot({
       ok: true, task_id: "fixture-translating", state: "translating", busy: true, percent: 24,
+      stage_index: 2,
       status_title: "翻译与审校", status_desc: "", stage_text: "翻译与审校",
       input_name: "the_colourcube_v1.0.0.zip",
       input_detail: "D:/maps/the_colourcube_v1.0.0.zip",
       output_path: "D:/maps/the_colourcube_v1.0.0_zh_cn.zip",
-      stats: {scanned: 9379, groups: 13, ai_passed: 5, issues: 0, elapsed_text: "13 秒", usage_text: "输入 1543，输出 46"},
-      buttons: {scan: "disabled", run: "stop", run_label: "停止汉化"},
-      connection: {}, history: [], summary: {}, queue: [], auto_continue: true, prefs: {},
+      stats: {scanned: 9379, groups: 13, ai_passed: 5, issues: 0, elapsed_text: "38 秒", usage_text: "输入 4.2 万，输出 6,810", cost_text: "预计花费 0.04 元"},
+      buttons: {scan: "disabled", scan_action: "scan", scan_label: "扫描预览", run: "stop", run_label: "停止汉化"},
+      connection: {has_api_key: true, model: "deepseek-flash"}, history: [], summary: {}, queue: [], auto_continue: true, prefs: {},
       runtime_problems: [], session: {}, records: [],
-      logs: [{id: "fixture-1", time: "21:45:06", level: "info", text: "[24%] 正在翻译并审校文本组"}],
+      logs: [
+        {id: "fixture-1", time: "21:45:02", level: "info", kind: "stage", text: "[12%] 扫描完成：发现 9379 条文本"},
+        {id: "fixture-2", time: "21:45:06", level: "info", kind: "detail", text: "[24%] 正在翻译并审校文本组 · 13/240 组 · 响应 410ms"},
+        {id: "fixture-3", time: "21:45:09", level: "warn", kind: "milestone", text: "[24%] 触发限流，等待 2 秒后重试"},
+      ],
     });
     ui.fixture = true;
     tab("logs");
@@ -758,8 +896,12 @@ window.applyFixture = function applyFixture(name) {
     return name;
   }
   if (name === "history-dialog") { $("historyText").textContent = "Ruralist · 当前对照任务，可以回到主界面继续。"; $("historyDialog").showModal(); return name; }
-  $("fill").style.width = "100%"; $("percent").textContent = "100%"; $("groups").textContent = "118"; $("passed").textContent = "117"; $("issues").textContent = "1"; $("badge").textContent = "(1)";
-  $("status").textContent = "汉化完成"; $("desc").textContent = "审计通过，有 1 条身份名保留原文；可以查看质量摘要。"; $("run").textContent = "查看质量摘要";
+  $("fill").style.width = "100%"; $("percent").textContent = "100%"; $("percent").classList.remove("muted");
+  renderStageRail(5, "complete");
+  $("groups").textContent = "118"; $("passed").textContent = "117"; $("issues").textContent = "1"; $("badge").textContent = "(1)";
+  $("status").textContent = "汉化完成"; $("desc").textContent = "审计通过，有 1 条身份名保留原文；可以查看质量摘要。";
+  $("scan").textContent = "打开目录"; $("scan").classList.add("soft-brand");
+  $("run").textContent = "查看质量摘要";
   if (name === "summary-dialog") { $("summaryText").innerHTML = "<p>对照数据：审计通过 · 118 组已处理</p>"; $("summaryDialog").showModal(); tab("preview"); return name; }
   if (name === "complete") { tab("preview"); return name; }
   if (name === "filter-lock") { $("filter").value = "lock"; tab("preview"); return name; }

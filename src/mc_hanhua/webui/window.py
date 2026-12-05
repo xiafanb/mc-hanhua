@@ -488,6 +488,22 @@ class HtmlMainWindow(QMainWindow):
             return self._open_path(self.controller.recovery_payload().get("report_path") or "")
         if command == "open_workspace":
             return self._open_path(self.controller.recovery_payload().get("workspace_path") or "")
+        if command == "open_output_dir":
+            target = (
+                self.controller.last_report.output_path
+                if self.controller.last_report is not None and self.controller.last_report.output_path
+                else self.controller.output_path
+            )
+            return self._open_path(str(target or ""))
+        if command == "copy_text":
+            text = str(payload.get("text") or "")
+            if not text:
+                return self.controller.snapshot(ok=False, toast="没有可复制的内容")
+            clipboard = QApplication.clipboard()
+            if clipboard is None:
+                return self.controller.snapshot(ok=False, toast="剪贴板不可用")
+            clipboard.setText(text)
+            return self.controller.snapshot(ok=True, toast=str(payload.get("toast") or "已复制到剪贴板"))
         if command == "reaudit":
             return self._reaudit()
         return self.controller.snapshot(ok=False, error="未知命令")
@@ -622,10 +638,11 @@ class HtmlMainWindow(QMainWindow):
             return self.controller.snapshot(ok=False, error="请选择有效的输入资源。", toast="请选择有效的输入资源。")
         self.controller.busy = True
         self.controller.state = "scanning"
+        self.controller.stage_index = 0
         self.controller.status_title = "扫描"
         self.controller.status_desc = "仅扫描，不调用翻译接口"
         self.controller.percent = 5
-        self.controller._log("开始扫描资源")
+        self.controller._log("开始扫描资源", kind="stage")
         from mc_hanhua.gui_workers import ScanPreviewWorker
 
         self.scan_worker = ScanPreviewWorker(input_path)

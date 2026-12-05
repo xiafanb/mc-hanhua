@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -16,8 +17,11 @@ from .nbt import (
     NbtTag,
     get_tag,
     iter_children,
+    iter_region_chunks,
+    iter_region_raw_chunks,
+    parse_region_chunk_nbt,
     read_nbt_file,
-    read_region_chunks,
+    read_region_chunk,
     set_string,
     write_nbt_file,
     write_region_chunks,
@@ -781,6 +785,39 @@ def _write_passages(
     return handled, changed
 
 
+# Pure Anvil terrain/light/biome/tick root keys inside .mca chunks.
+# Skipping construction of these subtrees (while still validating their byte
+# layout, lengths, UTF-8 strings, and EOF) avoids allocating millions of
+# palette strings and terrain arrays during scan without touching entities,
+# block_entities, structures, or any custom keys.
+_MCA_TERRAIN_SKIP_KEYS = frozenset(
+    {
+        "sections",
+        "Sections",
+        "Heightmaps",
+        "CarvingMasks",
+        "Lights",
+        "PostProcessing",
+        "biomes",
+        "Biomes",
+        "block_ticks",
+        "fluid_ticks",
+        "ToBeTicked",
+        "LiquidTicks",
+        "TileTicks",
+        "blending_data",
+        "below_zero_retrogen",
+        "Blocks",
+        "Data",
+        "Add",
+        "SkyLight",
+        "BlockLight",
+        "UpgradeData",
+    }
+)
+_MCA_CHUNK_CACHE_LIMIT = 8
+
+
 class NbtTextPlugin(ExtractorPlugin, WriterPlugin):
     name = "nbt-text"
 
@@ -798,16 +835,23 @@ class NbtTextPlugin(ExtractorPlugin, WriterPlugin):
         self.last_commands: list[tuple[str, str]] = []
         self.last_warnings: list[str] = []
         self.last_infos: list[str] = []
+        self.last_verified_mca_chunk_sha: dict[tuple[str, int], str] = {}
         try:
             if path.suffix.lower() == ".mca":
                 units: list[TextUnit] = []
-                for chunk in read_region_chunks(path):
-                    chunk_id = str(chunk["index"])
+                file_verified_shas: dict[tuple[str, int], str] = {}
+                for chunk in iter_region_chunks(
+                    path,
+                    skip_arrays=True,
+                    skip_root_keys=_MCA_TERRAIN_SKIP_KEYS,
+                ):
+                    chunk_idx = int(chunk["index"])
+                    file_verified_shas[(rel, chunk_idx)] = hashlib.sha256(bytes(chunk["raw"])).hexdigest()
                     units.extend(
                         _collect_nbt_units(
                             rel,
                             chunk["doc"].root,
-                            chunk_id=chunk_id,
+                            chunk_id=str(chunk_idx),
                             filtered_counts=self.last_filtered_counts,
                             filtered_details=self.last_filtered_details,
                             selector_refs=self.last_selector_refs,
@@ -817,6 +861,7 @@ class NbtTextPlugin(ExtractorPlugin, WriterPlugin):
                             commands=self.last_commands,
                         )
                     )
+                self.last_verified_mca_chunk_sha = file_verified_shas
                 return units
             doc = read_nbt_file(path)
             return _collect_nbt_units(
@@ -860,15 +905,21 @@ class NbtTextPlugin(ExtractorPlugin, WriterPlugin):
             return 0
         rel = _rel(root, path)
         if path.suffix.lower() == ".mca":
-            chunks = read_region_chunks(path)
             by_chunk: dict[str, list[TextUnit]] = {}
             for unit in units:
                 locator = json.loads(unit.locator)
                 by_chunk.setdefault(str(locator.get("chunk", "")), []).append(unit)
+            if not by_chunk:
+                return 0
+            chunks = list(iter_region_raw_chunks(path))
             changed = 0
             for chunk in chunks:
-                chunk_units = by_chunk.get(str(chunk["index"]), [])
-                if _apply_nbt_units(chunk["doc"].root, chunk_units, file_path=rel):
+                chunk_units = by_chunk.get(str(chunk["index"]))
+                if not chunk_units:
+                    continue
+                doc = parse_region_chunk_nbt(chunk)
+                if _apply_nbt_units(doc.root, chunk_units, file_path=rel):
+                    chunk["doc"] = doc
                     chunk["changed"] = True
                     changed += 1
             if changed:
@@ -912,24 +963,52 @@ def _collect_nbt_units(
             policy=policy,
         )
 
-    def walk(tag: NbtTag, path: list[str | int]) -> None:
-        if tag.type_id == TAG_STRING and _is_command_feedback_path(path):
-            filtered("command_feedback", path, tag.value)
+    path: list[str | int] = []
+
+    def walk(tag: NbtTag, in_last_output: bool = False, in_author: bool = False) -> None:
+        tag_type = tag.type_id
+        if tag_type == TAG_COMPOUND:
+            for child_key, child in tag.value.items():
+                key_lower = child_key.lower() if isinstance(child_key, str) else ""
+                path.append(child_key)
+                walk(
+                    child,
+                    in_last_output or key_lower == "lastoutput",
+                    in_author or key_lower == "author",
+                )
+                path.pop()
             return
-        if tag.type_id == TAG_STRING and _is_author_path(path):
-            filtered("author_name", path, tag.value)
+        if tag_type == TAG_LIST:
+            elem_type, items = tag.value
+            if elem_type not in (TAG_STRING, TAG_COMPOUND, TAG_LIST) or not items:
+                return
+            for idx, child in enumerate(items):
+                path.append(idx)
+                walk(child, in_last_output, in_author)
+                path.pop()
             return
-        if tag.type_id == TAG_STRING and path and str(path[-1]).lower() == "customname" and _looks_like_internal_id(_decode_custom_name_value(tag.value)):
-            filtered("entity_name_preserved", path, tag.value)
-            if custom_names is not None:
-                custom_names.add(_decode_custom_name_value(tag.value))
+        if tag_type != TAG_STRING:
             return
-        if tag.type_id == TAG_STRING and (player_name := _player_name_of(path, tag.value)):
-            filtered("player_name", path, tag.value)
-            if player_names is not None:
-                player_names.add(player_name)
+        if in_last_output:
+            filtered("command_feedback", list(path), tag.value)
             return
-        if tag.type_id == TAG_STRING and path and str(path[-1]).lower() == "customname":
+        if in_author:
+            filtered("author_name", list(path), tag.value)
+            return
+        last_part = path[-1] if path else None
+        last_lower = last_part.lower() if isinstance(last_part, str) else ""
+        if last_lower == "customname":
+            decoded = _decode_custom_name_value(tag.value)
+            if _looks_like_internal_id(decoded):
+                filtered("entity_name_preserved", list(path), tag.value)
+                if custom_names is not None:
+                    custom_names.add(decoded)
+                return
+            if (player_name := _player_name_of(path, tag.value)):
+                filtered("player_name", list(path), tag.value)
+                if player_names is not None:
+                    player_names.add(player_name)
+                return
             # Ordinary entity CustomName can be referenced by @e[name=...] or
             # execute if/unless data. Player-shaped names stay filtered here;
             # natural-language names are extracted as display candidates and
@@ -937,19 +1016,16 @@ def _collect_nbt_units(
             # Namespaced item components (minecraft:custom_name) are display
             # text and are still extracted below.
             if custom_names is not None:
-                custom_names.add(_decode_custom_name_value(tag.value))
-            if _looks_like_internal_id(_decode_custom_name_value(tag.value)):
-                filtered("entity_name_preserved", path, tag.value)
+                custom_names.add(decoded)
+            if not _looks_like_natural_display(decoded):
+                filtered("entity_name_preserved", list(path), tag.value)
                 return
-            if not _looks_like_natural_display(_decode_custom_name_value(tag.value)):
-                filtered("entity_name_preserved", path, tag.value)
-                return
-            _add_entity_display_name_units(rel, units, root, path, tag.value, chunk_id)
+            _add_entity_display_name_units(rel, units, root, list(path), tag.value, chunk_id)
             return
-        if tag.type_id == TAG_STRING and _is_safe_nbt_text_path(path, tag.value, standalone=standalone, structure_like=structure_like):
-            _add_nbt_string_units(rel, units, root, path, tag.value, chunk_id)
+        if _is_safe_nbt_text_path(path, tag.value, standalone=standalone, structure_like=structure_like):
+            _add_nbt_string_units(rel, units, root, list(path), tag.value, chunk_id)
             return
-        if tag.type_id == TAG_STRING and path and str(path[-1]).lower() == "command":
+        if last_lower == "command":
             if selector_refs is not None:
                 selector_refs.update(collect_selector_refs(tag.value))
                 selector_refs.update(collect_mechanism_refs(tag.value))
@@ -964,8 +1040,10 @@ def _collect_nbt_units(
             extracted_pointers = {
                 str(locator.get("pointer")) for locator, _ in command_units if locator.get("kind") == "json"
             }
+            path_copy = list(path)
+            context_str = "/".join(map(str, path_copy))
             for command_locator, text in command_units:
-                locator = {"path": path, "command": command_locator}
+                locator = {"path": path_copy, "command": command_locator}
                 if chunk_id is not None:
                     locator["chunk"] = chunk_id
                 metadata = {}
@@ -980,7 +1058,7 @@ def _collect_nbt_units(
                             file_path=rel,
                             format=NbtTextPlugin.name,
                             locator=json.dumps(locator, ensure_ascii=False),
-                            context="/".join(map(str, path)),
+                            context=context_str,
                             risk_level=RiskLevel.HIGH,
                             metadata=metadata,
                         )
@@ -990,19 +1068,15 @@ def _collect_nbt_units(
         if (
             standalone
             and structure_like
-            and tag.type_id == TAG_STRING
             and looks_translatable(tag.value)
-            and not _is_safe_nbt_text_path(path, tag.value, standalone=standalone, structure_like=structure_like)
         ):
             # Conservative: unknown custom fields in standalone structure NBT
             # stay untranslated and are recorded for review. Region/level trees
             # are too noisy for a default walk of every leftover string.
-            filtered("unknown_mechanism_field", path, tag.value)
+            filtered("unknown_mechanism_field", list(path), tag.value)
             return
-        for child_key, child in iter_children(tag):
-            walk(child, [*path, child_key])
 
-    walk(root, [])
+    walk(root)
 
     def visible(tag):
         if tag.type_id == TAG_STRING:
@@ -1719,18 +1793,39 @@ def _read_nbt_located_text(path: Path, unit: TextUnit, *, cache: dict[str, Any] 
     try:
         if path.suffix.lower() == ".mca":
             chunk_id = str(locator.get("chunk", ""))
-            chunks = cache.get(cache_key) if cache is not None else None
-            if chunks is None:
-                chunks = read_region_chunks(path)
-                if cache is not None:
-                    cache[cache_key] = chunks
-            tag = None
-            for chunk in chunks:
-                if str(chunk["index"]) == chunk_id:
-                    tag = get_tag(chunk["doc"].root, nbt_path)
-                    break
-            if tag is None:
+            try:
+                chunk_idx = int(chunk_id)
+            except (TypeError, ValueError) as exc:
+                raise LocatedTextReadError("locator_missing", f"chunk {chunk_id} invalid") from exc
+            chunk_root: NbtTag | None = None
+            chunk_cache: OrderedDict[int, NbtTag] | None = None
+            if cache is not None:
+                entry = cache.get(cache_key)
+                if isinstance(entry, OrderedDict):
+                    chunk_cache = entry
+                elif isinstance(entry, list):
+                    # Backwards compatibility if a caller pre-populated a chunk list.
+                    for chunk in entry:
+                        if str(chunk["index"]) == chunk_id:
+                            chunk_root = chunk["doc"].root
+                            break
+                else:
+                    chunk_cache = OrderedDict()
+                    cache[cache_key] = chunk_cache
+            if chunk_root is None and chunk_cache is not None and chunk_idx in chunk_cache:
+                chunk_cache.move_to_end(chunk_idx)
+                chunk_root = chunk_cache[chunk_idx]
+            if chunk_root is None:
+                chunk_obj = read_region_chunk(path, chunk_idx)
+                if chunk_obj is not None:
+                    chunk_root = chunk_obj["doc"].root
+                    if chunk_cache is not None:
+                        chunk_cache[chunk_idx] = chunk_root
+                        while len(chunk_cache) > _MCA_CHUNK_CACHE_LIMIT:
+                            chunk_cache.popitem(last=False)
+            if chunk_root is None:
                 raise LocatedTextReadError("locator_missing", f"chunk {chunk_id} missing")
+            tag = get_tag(chunk_root, nbt_path)
         else:
             root = cache.get(cache_key) if cache is not None else None
             if root is None:

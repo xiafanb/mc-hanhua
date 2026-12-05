@@ -79,25 +79,31 @@
 
       <!-- 执行卡 -->
       <div class="card">
-        <div class="card-title" id="status">等待开始</div>
+        <div class="card-head-row">
+          <div class="card-title" id="status">等待开始</div>
+          <span class="card-percent muted" id="percent">0%</span>
+        </div>
+        <div class="progress-block">
+          <div class="progress" role="progressbar" aria-label="任务进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div class="track"><i id="fill"></i></div>
+          </div>
+          <div class="stages" id="stages" aria-label="任务阶段进度">
+            <span>扫描</span><span>术语</span><span>翻译</span><span>审计</span><span>打包</span>
+          </div>
+        </div>
         <p class="card-desc" id="desc">选择输入资源后即可开始</p>
         <div class="card-metrics" id="metrics" hidden><span id="metricsText" hidden></span></div>
-        <div class="progress" role="progressbar" aria-label="任务进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-          <div class="track"><i id="fill"></i></div>
-          <span class="value" id="percent">0%</span>
-        </div>
-        <div class="stages" id="stages">准备 · 扫描 · 翻译与审校 · 写回审计 · 打包</div>
         <div class="actions">
-          <button type="button" id="scan" disabled>仅扫描预览</button>
+          <button type="button" id="scan" disabled>扫描预览</button>
           <button type="button" id="run" class="primary" disabled>开始汉化</button>
         </div>
       </div>
 
       <div class="stats">
-        <div class="stat" title="扫描期发现的全部文本条目"><span>扫描文本总数</span><b id="count">0</b></div>
+        <div class="stat clickable" data-jump-tab="preview" title="点击查看扫描预览（扫描期发现的全部文本条目）"><span>扫描文本总数</span><b id="count">0</b></div>
         <div class="stat" title="已处理结束的文本组，可能包含失败组；与「已翻译文本」口径不同"><span>已处理文本组</span><b id="groups">0</b></div>
         <div class="stat" title="最终译文与原文不同的文本数，含 AI、词库、记忆与手工修订；写回校验拒绝时会回落"><span>已翻译文本</span><b id="passed">0</b></div>
-        <div class="stat" title="扫描期未审计字段，加运行期校验失败与服务错误"><span>待复审问题</span><b id="issues">0</b></div>
+        <div class="stat clickable" data-jump-tab="review" title="点击直达问题审阅（扫描期未审计字段，加运行期校验失败与服务错误）"><span>待复审问题</span><b id="issues">0</b></div>
       </div>
 
       <div class="links">
@@ -113,7 +119,7 @@
     <section class="panel right">
       <div class="loghead">
         <h2>任务详情</h2>
-        <small>进度、内容与问题集中查看</small>
+        <small>默认聚焦里程碑与异常，可随时切回逐组明细</small>
       </div>
 
       <nav class="tabs" role="tablist" aria-label="任务详情">
@@ -128,13 +134,19 @@
       </div>
 
       <div class="toolbar">
-        <input class="search" id="search" type="text" aria-label="搜索记录" placeholder="搜索原文、译文或原因…">
+        <div class="focus-toggle" id="logFocusToggle" role="group" aria-label="日志显示范围">
+          <button type="button" class="active" data-focus="key">只看重点</button>
+          <button type="button" data-focus="all">全部明细</button>
+        </div>
+        <input class="search" id="search" type="text" aria-label="搜索记录" placeholder="搜索日志内容…">
         <select id="logLevel" aria-label="日志级别">
           <option value="all">全部级别</option>
+          <option value="stage">阶段</option>
           <option value="info">INFO</option>
-          <option value="warning">WARN</option>
+          <option value="warn">WARN</option>
           <option value="error">ERROR</option>
         </select>
+        <button type="button" class="copy-btn" id="copyLogs" title="复制当前筛选可见的日志">复制</button>
         <select id="filter" aria-label="内容类型" hidden>
           <option value="all">全部内容</option>
           <option value="display">可翻译</option>
@@ -155,7 +167,7 @@
 
   <footer class="footer">
     <span id="taskState">等待开始</span>
-    <span id="connectionState">本地词库模式</span>
+    <button type="button" class="conn-pill" id="connectionState">本地词库模式</button>
   </footer>
 </div>
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html as _html
 import json
 from typing import Any
 
@@ -648,6 +649,138 @@ def format_amount(cost: float | None, currency: str = "CNY") -> str:
     return f"预计花费 {cost:.2f} 元"
 
 
+COST_STAGE_LABELS: dict[str, str] = {
+    "auto_glossary": "自动术语",
+    "draft": "正文初翻",
+    "review": "审校",
+    "repair_fallback": "修复与兜底",
+    "passage_d": "整句拆分(D)",
+    "other": "其他请求",
+}
+
+WALL_STAGE_LABELS: dict[str, str] = {
+    "auto_glossary": "自动术语",
+    "body_translation": "正文翻译",
+    "passage_d": "整句拆分(D)",
+    "nested_archives": "内嵌压缩包",
+}
+
+
+def estimate_cost_breakdown(
+    usage_breakdown: dict[str, Any] | None,
+    model_prices: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Aggregate per-stage metrics and per-currency spend without mixing currencies."""
+
+    by_stage: dict[str, dict[str, Any]] = {}
+    costs_by_currency: dict[str, float] = {}
+    unpriced_models: set[str] = set()
+    if not isinstance(usage_breakdown, dict):
+        return {"by_stage": by_stage, "costs_by_currency": costs_by_currency, "unpriced_models": []}
+    for stage, by_model in usage_breakdown.items():
+        if not isinstance(by_model, dict):
+            continue
+        stage_entry: dict[str, Any] = {
+            "attempts": 0,
+            "ok_requests": 0,
+            "usage_reported_requests": 0,
+            "usage_missing_requests": 0,
+            "elapsed_ms": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "reasoning_tokens": 0,
+            "total_tokens": 0,
+            "costs_by_currency": {},
+            "unpriced_models": [],
+        }
+        stage_unpriced: set[str] = set()
+        for model, metrics in by_model.items():
+            if not isinstance(metrics, dict):
+                continue
+            for key in (
+                "attempts",
+                "ok_requests",
+                "usage_reported_requests",
+                "usage_missing_requests",
+                "elapsed_ms",
+                "prompt_tokens",
+                "completion_tokens",
+                "cached_tokens",
+                "reasoning_tokens",
+                "total_tokens",
+            ):
+                stage_entry[key] += int(metrics.get(key) or 0)
+            price = model_price_for(model_prices, str(model))
+            cost = estimate_cost(metrics, price)
+            if cost is not None:
+                currency = str((price or {}).get("currency") or "CNY").upper()
+                stage_entry["costs_by_currency"][currency] = stage_entry["costs_by_currency"].get(currency, 0.0) + cost
+                costs_by_currency[currency] = costs_by_currency.get(currency, 0.0) + cost
+            elif int(metrics.get("prompt_tokens") or 0) > 0 or int(metrics.get("completion_tokens") or 0) > 0:
+                stage_unpriced.add(str(model))
+                unpriced_models.add(str(model))
+        stage_entry["unpriced_models"] = sorted(stage_unpriced)
+        by_stage[str(stage)] = stage_entry
+    return {
+        "by_stage": by_stage,
+        "costs_by_currency": costs_by_currency,
+        "unpriced_models": sorted(unpriced_models),
+    }
+
+
+def _format_currency_totals(costs_by_currency: dict[str, float]) -> str:
+    parts = []
+    for currency, amount in sorted(costs_by_currency.items()):
+        parts.append(f"${amount:.2f}" if currency == "USD" else f"{amount:.2f} 元")
+    return " + ".join(parts)
+
+
+def format_cost_breakdown_html(
+    usage_breakdown: dict[str, Any] | None,
+    stage_wall_ms: dict[str, int] | None,
+    model_prices: dict[str, Any] | None,
+    *,
+    usage_missing_requests: int = 0,
+) -> str:
+    """Compact per-stage breakdown for the scrollable quality summary dialog."""
+
+    summary = estimate_cost_breakdown(usage_breakdown, model_prices)
+    by_stage = summary["by_stage"]
+    wall_parts = [
+        f"{WALL_STAGE_LABELS.get(stage, _html.escape(str(stage)))} {format_duration_ms(ms)}"
+        for stage, ms in (stage_wall_ms or {}).items()
+        if int(ms or 0) > 0
+    ]
+    if not by_stage and not wall_parts:
+        return ""
+    lines = []
+    if wall_parts:
+        lines.append(f"<p>阶段墙钟（互斥区间）：{' · '.join(wall_parts)}。</p>")
+    ordered = ["auto_glossary", "draft", "review", "repair_fallback", "passage_d", "other"]
+    for stage in [s for s in ordered if s in by_stage] + [s for s in by_stage if s not in ordered]:
+        entry = by_stage[stage]
+        label = COST_STAGE_LABELS.get(stage, _html.escape(stage))
+        parts = [f"尝试 {entry['attempts']} 次（成功 {entry['ok_requests']}）"]
+        if entry["prompt_tokens"] or entry["completion_tokens"]:
+            parts.append(f"Token {entry['prompt_tokens']:,}/{entry['completion_tokens']:,}")
+        if entry["elapsed_ms"]:
+            parts.append(f"累计请求 {format_duration_ms(entry['elapsed_ms'])}")
+        cost_text = _format_currency_totals(entry["costs_by_currency"])
+        if cost_text and entry["unpriced_models"]:
+            parts.append(f"约 {cost_text}（另有未配置单价模型）")
+        elif cost_text:
+            parts.append(f"约 {cost_text}")
+        elif entry["unpriced_models"]:
+            parts.append("未配置单价")
+        if entry["usage_missing_requests"]:
+            parts.append(f"缺用量 {entry['usage_missing_requests']} 次")
+        lines.append(f"<p>· {label}：{' · '.join(parts)}</p>")
+    if usage_missing_requests:
+        lines.append(f"<p>注：共 {int(usage_missing_requests)} 次成功响应未返回 Token 用量，未计入 0。</p>")
+    return "".join(lines)
+
+
 def metrics_texts(
     *,
     elapsed_ms: float | int = 0,
@@ -716,8 +849,41 @@ def drop_plan(*, has_input: bool, busy: bool, count: int, has_queue: bool = Fals
     return 1, count - 1
 
 
+PIPELINE_STAGES = ("扫描", "术语", "翻译", "审计", "打包")
+
+
+def stage_index_for(state: str, stage: str = "", message: str = "") -> int:
+    """Map task state and progress stage to the 5-step UI stage rail.
+
+    Returns ``-1`` for idle/ready (nothing lit), ``0..4`` for the active step
+    (扫描/术语/翻译/审计/打包), and ``5`` when all five steps are complete.
+    """
+
+    st = str(state or "")
+    ev = str(stage or "")
+    msg = str(message or "")
+    if st == "complete" or ev == "complete":
+        return 5
+    if ev in {"pack", "save"}:
+        return 4
+    if st == "blocked" or ev in {"write", "audit"}:
+        return 3
+    if ev in {"ai", "review", "repair", "nested"}:
+        return 2
+    if ev == "plan" or (ev == "scan" and "术语" in msg):
+        return 1
+    if ev in {"prepare", "scan"} or st in {"scanning", "scanned"}:
+        return 0
+    return -1
+
+
 def button_for_state(
-    state: str, *, has_input: bool = False, complete: bool = False, has_queue: bool = False
+    state: str,
+    *,
+    has_input: bool = False,
+    complete: bool = False,
+    has_queue: bool = False,
+    has_output: bool = False,
 ) -> dict[str, str]:
     mapping = {
         "idle": {"scan": "disabled", "run": "disabled", "run_label": "开始汉化"},
@@ -739,5 +905,13 @@ def button_for_state(
         # 完成态 + 还有排队项：运行按钮必须是**显式**启动队首的入口。完成态把
         # 按钮让给质量摘要（摘要另有底部链接），而自动继续只由完成回调触发——
         # 用户在这之后才拖进来的包会入队却永远等不到启动（2026-09-24 缺陷）。
-        return {"scan": "enabled", "run": "queue", "run_label": "开始下一个排队任务"}
-    return mapping.get(state, mapping["idle"])
+        result = {"scan": "enabled", "run": "queue", "run_label": "开始下一个排队任务"}
+    else:
+        result = dict(mapping.get(state, mapping["idle"]))
+    if state == "complete" and has_output:
+        result["scan_action"] = "open_output"
+        result["scan_label"] = "打开目录"
+    else:
+        result["scan_action"] = "scan"
+        result["scan_label"] = "扫描预览"
+    return result
