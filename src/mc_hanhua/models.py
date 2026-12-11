@@ -60,6 +60,13 @@ FAILURE_REASON_LABELS = {
     "puzzle_content": "谜题文本需要保留",
     "cross_id_mismatch": "批翻译 ID 交叉错位",
     "official_term_conflict": "官方术语冲突",
+    "family_alignment_failed": "自动术语词族对齐未通过",
+    "alignment_failed": "自动术语概念对齐未通过",
+    "resolution_failed": "自动术语冲突消解未通过",
+    "review_failed": "自动术语复审未通过",
+    "definition_failed": "自动术语定译未通过",
+    "discovery_failed": "自动术语抽取未通过",
+    "coverage_failed": "自动术语查漏未通过",
 }
 
 

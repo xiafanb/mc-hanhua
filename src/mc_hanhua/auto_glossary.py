@@ -611,6 +611,24 @@ def align_families(decisions: list[dict], candidates: list[Candidate], records: 
     by_id = {e.id: e for e in records}
     independent: set[tuple[int, int]] = set()
     required: set[tuple[int, int]] = set()
+    required_senses: dict[tuple[int, int], set[int]] = {}
+
+    def _matched_senses(core_idx: int, child_idx: int) -> set[int]:
+        core = decisions[core_idx]
+        child = decisions[child_idx]
+        matched_keys = {
+            a.lower()
+            for a in core["aliases"]
+            if any(len(a) < len(b) and term_pattern(a).search(b) for b in child["aliases"])
+        }
+        if not matched_keys:
+            return set()
+        return {
+            k
+            for k, other in enumerate(decisions)
+            if other["status"] == "accepted" and any(al.lower() in matched_keys for al in other["aliases"])
+        }
+
     for _ in range(2):
         pairs = []
         for i, core in enumerate(decisions):
@@ -621,13 +639,26 @@ def align_families(decisions: list[dict], candidates: list[Candidate], records: 
                     continue
                 if core["target"] in child["target"]:
                     continue
-                if not any(len(a) < len(b) and term_pattern(a).search(b) for a in core["aliases"] for b in child["aliases"]):
+                senses = _matched_senses(i, j)
+                if not senses:
                     continue
-                pairs.append({"core_id": str(i), "child_id": str(j),
-                              "core": {"source": core["source"], "target": core["target"], "reason": core["reason"]},
-                              "compound": {"source": child["source"], "target": child["target"], "reason": child["reason"]},
-                              "core_examples": [by_id[k].text for k in core["evidence"][:2]],
-                              "examples": [by_id[k].text for k in child["evidence"][:2]]})
+                # Polysemous core (same alias split into distinct local senses): if the
+                # compound already uses one valid sense, never force-overwrite it with a
+                # competing sense (prevents round-1/round-2 ping-pong deadlock).
+                if any(decisions[k]["target"] in child["target"] for k in senses):
+                    continue
+                pair_item = {
+                    "core_id": str(i),
+                    "child_id": str(j),
+                    "core": {"source": core["source"], "target": core["target"], "reason": core["reason"]},
+                    "compound": {"source": child["source"], "target": child["target"], "reason": child["reason"]},
+                    "core_examples": [by_id[k].text for k in core["evidence"][:2]],
+                    "examples": [by_id[k].text for k in child["evidence"][:2]],
+                }
+                other_targets = sorted({decisions[k]["target"] for k in senses if k != i and decisions[k]["target"] != core["target"]})
+                if other_targets:
+                    pair_item["other_senses"] = other_targets
+                pairs.append(pair_item)
         if not pairs:
             return decisions
         for batch in _batches(pairs):
@@ -637,7 +668,7 @@ def align_families(decisions: list[dict], candidates: list[Candidate], records: 
                 "consistent表示现有中文是否已一致。自然汉语构词不要求逐字子串：普通类名及其正常缩略构词可以consistent=true，固定专名不能随意换名。"
                 "颜色词与材质词是不同词义，不能把金材质物品改成金色物品；普通位置描述也不能凭词形强并成同一个地点。"
                 "不要把不同原词的两个物品仅因都含钥匙/按钮等字样视作同一物品。"
-                "若只是英文词形相同但意义不同，same_concept=false并说明证据。仅按给出的id修改target，不改source和作用域。"
+                "若只是英文词形相同但意义不同（或复合词属于other_senses中的另一词义），same_concept=false并说明证据。仅按给出的id修改target，不改source和作用域。"
                 '返回JSON：{"relations":[{"core_id":"0","child_id":"1","same_concept":true,"consistent":false,"reason":"依据"}],'
                 '"corrections":[{"id":"1","target":"统一后的译名","reason":"具体冲突"}]}。\n'
                 + json.dumps(batch, ensure_ascii=False)
@@ -654,16 +685,18 @@ def align_families(decisions: list[dict], candidates: list[Candidate], records: 
                 pair = (row.get("core_id"), row.get("child_id"))
                 if not all(isinstance(k, str) for k in pair) or pair not in allowed_pairs:
                     continue
+                pair_int = (int(pair[0]), int(pair[1]))
                 if row.get("same_concept") is True:
                     if not isinstance(row.get("consistent"), bool):
                         return None
                     if row["consistent"]:
-                        independent.add(tuple(int(k) for k in pair))
+                        independent.add(pair_int)
                     else:
-                        required.add(tuple(int(k) for k in pair))
+                        required.add(pair_int)
+                        required_senses[pair_int] = _matched_senses(*pair_int) or {pair_int[0]}
                     seen_pairs.add(pair)
                 elif row.get("same_concept") is False:
-                    independent.add(tuple(int(k) for k in pair))
+                    independent.add(pair_int)
                     seen_pairs.add(pair)
             if seen_pairs != allowed_pairs:
                 return None
@@ -676,8 +709,10 @@ def align_families(decisions: list[dict], candidates: list[Candidate], records: 
                                        "reason": "family alignment: " + correction["reason"]}], candidates, records)
                 if len(checked) == 1 and checked[0]["status"] == "accepted":
                     decisions[int(key)] = checked[0]
-    if any(decisions[i]["target"] not in decisions[j]["target"] for i, j in required - independent):
-        return None
+    for i, j in required - independent:
+        senses = required_senses.get((i, j)) or {i}
+        if not any(decisions[k]["target"] in decisions[j]["target"] for k in senses):
+            return None
     normalized = _decisions(decisions, candidates, records)
     return None if any(d["status"] == "deferred" for d in normalized) else normalized
 

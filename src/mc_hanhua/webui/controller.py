@@ -1071,6 +1071,9 @@ class TaskController:
             breakdown=getattr(event, "usage_breakdown", None),
             stage_wall_ms=getattr(event, "stage_wall_ms", None),
         )
+        usage_text = usage_line(event.token_usage or None, event.usage_reported_requests)
+        if usage_text:
+            detail.append(f"Token {usage_text}")
         if event.failure_counts:
             detail.append(f"失败 {summarize_failure_counts(event.failure_counts)}")
         if event.last_error:
