@@ -6,6 +6,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .models import ArchiveResult, TextUnit, TranslationReport, summarize_failure_counts
+from .quality import unit_outcome_status
 
 
 def _intentional_keep_reason(unit: TextUnit) -> str:
@@ -31,6 +32,8 @@ def write_json_report(path: Path, report: TranslationReport, units: list[TextUni
         "units": [
             {
                 "id": unit.id,
+                "outcome": unit_outcome_status(unit),
+                "sentence_atomic_group": unit.metadata.get("sentence_atomic_group", ""),
                 "source_text": unit.source_text,
                 "final_target": unit.final_target,
                 "file_path": unit.file_path,

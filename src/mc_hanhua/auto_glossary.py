@@ -99,9 +99,38 @@ def _flat(text: str) -> str:
 
 def _wire(e: Evidence) -> dict:
     """Keep provenance on disk; compact repeated world paths on the wire."""
-    path = e.file.split("/datapacks/", 1)
+    path = ("/" + e.file.replace("\\", "/")).split("/datapacks/", 1)
     scope = path[1].split("/", 1)[0] if len(path) > 1 else "world"
     return {"id": e.id, "text": e.text, "namespace": scope, "role": e.role}
+
+
+def _discovery_records(records: list[Evidence]) -> list[dict]:
+    """Collapse exact template copies only for discovery and its coverage pass.
+
+    Keep the first real ID. _candidates checks that citation, then finds all
+    occurrences in the uncompressed corpus before any scope is assigned.
+    """
+    unique = {}
+    for record in records:
+        key = (record.file, record.role, record.text)
+        if key not in unique:
+            unique[key] = _wire(record)
+        else:
+            row = unique[key]
+            row["copies"] = row.get("copies", 1) + 1
+    return list(unique.values())
+
+
+def _review_excerpt(text: str, aliases: list[str], limit: int = 360) -> str:
+    """Keep a complete, attested spelling and its surrounding context."""
+    if len(text) <= limit:
+        return text
+    for alias in sorted(aliases, key=len, reverse=True):
+        match = term_pattern(alias).search(text)
+        if match:
+            start = max(0, min(len(text) - limit, match.start() - (limit - len(alias)) // 2))
+            return text[start:start + limit]
+    return text[:limit]
 
 
 def collect_evidence(units: Iterable[TextUnit]) -> list[Evidence]:
@@ -433,9 +462,11 @@ def review_decisions(
         evidence = []
         for key in d["evidence"]:
             record = by_id[key]
-            if record.text not in seen:
-                seen.add(record.text)
-                evidence.append({**_wire(record), "text": record.text[:360]})
+            excerpt = _review_excerpt(record.text, d["aliases"])
+            key = (record.file, record.role, excerpt)
+            if key not in seen:
+                seen.add(key)
+                evidence.append({**_wire(record), "text": excerpt})
                 if len(evidence) == 3:
                     break
         rows.append({"id": str(len(accepted)), "source": source, "aliases": d["aliases"], "target": d["target"],
@@ -903,7 +934,7 @@ def build_auto_glossary(
         return [], stats("none", candidates=0)
 
     _check_cancelled(translator)
-    discovery_records = [_wire(e) for e in records]
+    discovery_records = _discovery_records(records)
     # Important lowercase destinations can be omitted when mixed with books/tooling.
     short_records = [e for e in discovery_records if e["role"] == "sign"
                      or (len(e["text"]) <= 90 and e["namespace"] == "world")]

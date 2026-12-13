@@ -13,6 +13,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed
 from threading import Event, Lock
 from uuid import uuid4
 
+from .cost import SpendingLimit
 from .events import bind_current_sink, emit_event
 from .glossary import Glossary
 from .models import TextUnit, TranslationGroup
@@ -47,6 +48,10 @@ GroupResultCallback = Callable[[TranslationGroup, dict[str, str]], None]
 
 class TranslationPaused(RuntimeError):
     """Raised after repeated API rate limits so checkpointed work can be resumed."""
+
+
+class TaskBudgetPaused(TranslationPaused):
+    """Stop scheduling, but checkpoint already admitted groups first."""
 
 
 class RequestBudgetExhausted(RuntimeError):
@@ -111,7 +116,12 @@ class RunCostLedger:
     or out-of-order events.
     """
 
-    def __init__(self, run_id: str | None = None) -> None:
+    def __init__(self, run_id: str | None = None, *, max_requests: int | None = None, spending: SpendingLimit | None = None) -> None:
+        self.spending = spending
+        if max_requests is not None and (type(max_requests) is not int or max_requests < 0):
+            raise ValueError("max_requests must be a non-negative integer")
+        self._max_requests = max_requests
+        self._reserved = 0
         self.run_id = str(run_id or uuid4().hex[:12])
         self._lock = Lock()
         self._seq = 0
@@ -122,6 +132,40 @@ class RunCostLedger:
     def _normalize_stage(stage: str) -> str:
         return stage if stage in COST_STAGES else "other"
 
+    def check_capacity(self) -> None:
+        with self._lock:
+            self._check_capacity_locked()
+
+    def _check_capacity_locked(self) -> None:
+        if self.spending:
+            if self.spending.problem:
+                raise TaskBudgetPaused(self.spending.problem)
+            if self.spending.charged >= self.spending.limit:
+                raise TaskBudgetPaused("本次运行金额上限已达到，任务暂停。")
+        if self._max_requests is not None and self._reserved >= self._max_requests:
+            raise TaskBudgetPaused(f"本次任务已用完 {self._max_requests} 次 AI 请求额度，任务暂停。")
+
+    def reserve_attempt(self, stage_budget: RunBudget | None, *, model="", payload=None):
+        """Reserve stage, run and spending quotas atomically before sending."""
+        with self._lock:
+            self._check_capacity_locked()
+            amount = None
+            if self.spending:
+                amount = self.spending.quote(model, payload or {})
+                if amount is None:
+                    raise TaskBudgetPaused("模型单价或输出上限无法确认，任务暂停。")
+                if self.spending.charged + amount > self.spending.limit:
+                    raise TaskBudgetPaused(
+                        f"本次运行金额上限 {self.spending.limit} {self.spending.rates.currency}，"
+                        f"已用及在途 {self.spending.charged:.6f}，下一次需预留 {amount:.6f}，任务暂停。"
+                    )
+            if stage_budget is not None and not stage_budget.try_acquire():
+                raise RequestBudgetExhausted()
+            if self.spending:
+                self.spending.charged += amount
+            self._reserved += 1
+            return amount
+
     def record_attempt(
         self,
         *,
@@ -130,11 +174,14 @@ class RunCostLedger:
         elapsed_ms: int,
         outcome: str,
         usage: dict[str, int] | None = None,
+        reservation=None,
     ) -> int:
         bucket_stage = self._normalize_stage(str(stage or ""))
         bucket_model = str(model or "unknown")
         ms = max(0, int(elapsed_ms))
         with self._lock:
+            if self.spending and reservation is not None:
+                self.spending.settle(reservation, usage)
             by_model = self._breakdown.setdefault(bucket_stage, {})
             entry = by_model.setdefault(
                 bucket_model,
@@ -408,13 +455,52 @@ def _chat_term_hit(entry: object, text: str) -> bool:
     return _term_occurs(source.lower(), (text or "").lower())
 
 
-def _term_meaning_hint(mapping: dict[str, str]) -> str:
+def _book_context(group: TranslationGroup) -> tuple[str, set[str]]:
+    """Order overlapping page windows and flag likely continuations for reading only."""
+    pages = {}
+    legacy = {}
+    for unit in group.units:
+        window = unit.metadata.get("book_reading_context")
+        if not window:
+            continue
+        if isinstance(window, str):
+            # Older manifests used formatted text instead of numbered pairs.
+            for page in re.split(r"(?m)(?=^第\d+页：)", window):
+                if page:
+                    legacy[page.rstrip("\n")] = None
+        else:
+            pages.update(window)
+    lines = []
+    for number, body in sorted(pages.items()):
+        previous = pages.get(number - 1, "").rstrip()
+        if (re.search(r"[a-zA-Z,]$", previous) and re.match(r"\s*[a-z]", body)
+                and "[动态显示内容]" not in previous + body):
+            lines.append(f"（第{number}页可能续接上页，仅供理解，不跨页移动译文。）")
+        lines.append(f"第{number}页：{body}")
+    context = "\n".join([*lines, *legacy])[:12000]
+    return context, {body for body in pages.values() if body and body in context}
+
+
+_TERM_GUIDE = (
+    "下面生成的是带标记的中间译稿，程序稍后才会填回术语。现在不要填入中文译名。"
+    "例如原文 Take {term0}. 应写成 拿走{term0}。标记必须逐字保留。\n"
+)
+
+
+def _term_meaning_hint(mapping: dict[str, str], *, shared: bool = False) -> str:
     if not mapping:
         return ""
-    return ("下面生成的是带标记的中间译稿，程序稍后才会填回术语。现在不要填入中文译名。"
-            "例如原文 Take {term0}. 应写成 拿走{term0}。标记必须逐字保留。\n"
-            "术语标记释义（只供理解词义、选择量词和组织语句）："
-            + json.dumps(mapping, ensure_ascii=False) + "\n")
+    prefix = "本段释义" if shared else _TERM_GUIDE + "术语标记释义（只供理解词义、选择量词和组织语句）："
+    return prefix + json.dumps(mapping, ensure_ascii=False) + "\n"
+
+
+def _group_term_guide(masked_sources, *, review: bool) -> str:
+    if sum(bool(mapping) for _, mapping in masked_sources.values()) < 2:
+        return ""
+    guide = _TERM_GUIDE + "释义只供理解词义、选择量词和组织语句。同名标记按各编号原文的释义理解，不能跨段套用。\n"
+    if review:
+        guide += "草稿可能已填回中文译名，修订输出仍须保留对应原文标记。\n"
+    return guide
 
 
 def _is_ascii_word_char(char: str) -> bool:
@@ -887,6 +973,7 @@ class OpenAICompatibleTransport(TranslatorProvider):
             self.planned_review_calls += review_calls
         workers = min(self.max_workers, len(groups))
         group_iterator = iter(groups)
+        budget_pause = None
         with ThreadPoolExecutor(max_workers=workers, initializer=bind_current_sink) as executor:
             futures: dict[object, TranslationGroup] = {}
 
@@ -909,6 +996,9 @@ class OpenAICompatibleTransport(TranslatorProvider):
                     group = futures.pop(future)
                     try:
                         group_targets = future.result()
+                    except TaskBudgetPaused as exc:
+                        budget_pause = exc
+                        continue
                     except TranslationPaused:
                         for pending in futures:
                             pending.cancel()
@@ -937,7 +1027,10 @@ class OpenAICompatibleTransport(TranslatorProvider):
                         last_error = self.last_error if group_failed else ""
                     if on_progress:
                         on_progress(completed, len(groups), failed_groups, last_error, group)
-                    submit_next()
+                    if budget_pause is None:
+                        submit_next()
+        if budget_pause is not None:
+            raise budget_pause
         return results
 
     def _mark_review_pending(self, units: list[TextUnit], reason: str) -> None:
@@ -978,8 +1071,11 @@ class OpenAICompatibleTransport(TranslatorProvider):
 
         last_error: BaseException | None = None
         req_model = str(payload.get("model") or self.model or "unknown")
+        if self.cost_ledger.spending and "max_tokens" not in payload and "max_completion_tokens" not in payload:
+            payload = {**payload, "max_tokens": 4096}
         for attempt in range(self.max_retries + 1):
             self._check_cancelled()
+            self.cost_ledger.check_capacity()
             if request_budget is not None and request_budget.exhausted:
                 raise RequestBudgetExhausted()
             attempt_started = time.monotonic()
@@ -993,8 +1089,7 @@ class OpenAICompatibleTransport(TranslatorProvider):
                 try:
                     request = self._request(payload)
                     self._check_cancelled()
-                    if request_budget is not None and not request_budget.try_acquire():
-                        raise RequestBudgetExhausted()
+                    reservation = self.cost_ledger.reserve_attempt(request_budget, model=req_model, payload=payload)
                     net_started = time.monotonic()
                     sent = True
                     try:
@@ -1014,20 +1109,29 @@ class OpenAICompatibleTransport(TranslatorProvider):
                     usage_values = self._record_usage(data, stage=stage, model=req_model)
                     net_ms = int((time.monotonic() - net_started) * 1000)
                     self.cost_ledger.record_attempt(
-                        stage=stage, model=req_model, elapsed_ms=net_ms, outcome="ok", usage=usage_values,
+                        stage=stage, model=req_model, elapsed_ms=net_ms, reservation=reservation, outcome="ok", usage=usage_values,
                     )
                     self._record_attempt(attempt, attempt_started, outcome="ok")
                     return data
                 finally:
                     with self._state_lock:
                         self.in_flight_requests -= 1
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                if sent:
+                    self.cost_ledger.record_attempt(
+                        stage=stage, model=req_model, elapsed_ms=int((time.monotonic() - net_started) * 1000),
+                        reservation=reservation, outcome="invalid_response",
+                    )
+                    if self.cost_ledger.spending:
+                        raise TaskBudgetPaused("无法解析接口用量，已暂停后续请求。") from exc
+                raise
             except urllib.error.HTTPError as exc:
                 with self._state_lock:
                     self.api_requests += 1
                 if sent:
                     net_ms = int((time.monotonic() - net_started) * 1000)
                     self.cost_ledger.record_attempt(
-                        stage=stage, model=req_model, elapsed_ms=net_ms, outcome=f"http_{exc.code}", usage=None,
+                        stage=stage, model=req_model, elapsed_ms=net_ms, reservation=reservation, outcome=f"http_{exc.code}", usage=None,
                     )
                 self._record_attempt(attempt, attempt_started, outcome=f"http_{exc.code}")
                 if exc.code in self._FATAL_HTTP_CODES:
@@ -1055,12 +1159,13 @@ class OpenAICompatibleTransport(TranslatorProvider):
                 if sent:
                     net_ms = int((time.monotonic() - net_started) * 1000)
                     self.cost_ledger.record_attempt(
-                        stage=stage, model=req_model, elapsed_ms=net_ms, outcome="transport", usage=None,
+                        stage=stage, model=req_model, elapsed_ms=net_ms, reservation=reservation, outcome="transport", usage=None,
                     )
                 self._record_attempt(attempt, attempt_started, outcome="transport")
 
             if attempt == self.max_retries:
                 break
+            self.cost_ledger.check_capacity()
             if request_budget is not None and request_budget.exhausted:
                 self._check_cancelled()
                 raise RequestBudgetExhausted()
@@ -1612,7 +1717,7 @@ class OpenAICompatibleTranslator(OpenAICompatibleTransport):
         repair: bool = False,
     ) -> dict[str, str] | None:
         from .semantic_review import checks_for, review_fields_complete, review_hint, review_passed
-        from .sentence_protocol import content_reason, hint, parse, reference_sources, style_run_hint, style_runs, term_reason
+        from .sentence_protocol import content_reason, hint, joint_hint, parse, reference_sources, style_run_hint, style_runs, term_reason
 
         masked_sources = self._masked_group_sources(group, glossary)
         protocol_hint = hint(group) if getattr(self, "sentence_protocol_enabled", True) else ""
@@ -1623,11 +1728,12 @@ class OpenAICompatibleTranslator(OpenAICompatibleTransport):
         for run in passage_runs(group.units):
             for position, unit_index in enumerate(run, start=1):
                 passage_note[unit_index] = f"（同一段连续文本 第 {position}/{len(run)} 行）"
+        term_guide = _group_term_guide(masked_sources, review=review)
         segment_lines = []
         for index, unit in enumerate(group.units, start=1):
             masked, term_map = masked_sources[unit.id]
             note = passage_note.get(index - 1, "")
-            note += _term_meaning_hint(term_map)
+            note += _term_meaning_hint(term_map, shared=bool(term_guide))
             if group.container_type == "book":
                 page = unit.metadata.get("book_page", "未知")
                 masked = f"[page={page}] {masked}"
@@ -1635,19 +1741,13 @@ class OpenAICompatibleTranslator(OpenAICompatibleTransport):
                 segment_lines.append(f"@@{index}@@{note} 原文：{masked}\n草稿：{drafts[unit.id]}")
             else:
                 segment_lines.append(f"@@{index}@@{note} {masked}")
-        # Neighbor windows overlap. Deduplicate complete page blocks (not lines,
-        # since identical lines can be meaningful on different pages).
-        contexts = list(dict.fromkeys(
-            page.rstrip("\n")
-            for unit in group.units
-            for page in re.split(r"(?m)(?=^第\d+页：)", str(unit.metadata.get("book_reading_context", "")))
-            if page
-        ))
-        if contexts:
-            segment_lines.insert(0, "以下为只读相邻页上下文（含已有中文，不作为额外输出段落）：\n" + "\n".join(contexts)[:12000])
+        context, included_pages = _book_context(group)
+        if context:
+            segment_lines.insert(0, "以下为只读相邻页上下文（含已有中文，不作为额外输出段落）：\n" + context)
         display_contexts = list(dict.fromkeys(
             str(unit.metadata["display_reading_context"])
             for unit in group.units if unit.metadata.get("display_reading_context")
+            and unit.metadata["display_reading_context"] not in included_pages
         ))
         if display_contexts:
             segment_lines.insert(0, "以下为只读完整显示文本，供理解语序；未编号的只读内容不获得写入位置：\n" + "\n".join(display_contexts)[:12000])
@@ -1687,6 +1787,7 @@ class OpenAICompatibleTranslator(OpenAICompatibleTransport):
             f"Minecraft 简体中文本地化：{task}以下{group.container_type}片段。\n"
             + (f"术语：{terms}\n" if term_hits else "")
             + official_line
+            + (joint_hint(group, glossary) if protocol_hint else "")
             + self._font_hint()
             + "按片段阅读顺序理解上下文；保留占位符、§颜色码、URL、命令、换行语义，不增删事实。"
             + NAME_RULE
@@ -1698,6 +1799,7 @@ class OpenAICompatibleTranslator(OpenAICompatibleTransport):
             + ("若全部草稿准确且格式完整，仅输出 @@OK@@；否则输出全部片段的修订译文，保留原文中的 {termN} 标记。\n"
                if review and not semantic_checks else "")
             + repair_hint
+            + term_guide
             + "\n".join(segment_lines)
         )
         if protocol_hint:

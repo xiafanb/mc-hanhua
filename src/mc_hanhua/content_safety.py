@@ -11,6 +11,7 @@ import re
 from collections import defaultdict
 from collections.abc import Iterable
 
+from .instruction_semantics import equivalent_exception, instruction_reason
 from .models import TextUnit, structured_locator
 
 _ARTIFACT_PATTERNS = (
@@ -20,9 +21,17 @@ _ARTIFACT_PATTERNS = (
     re.compile(r"```"),
     re.compile(r"\*\*[^*\n]+\*\*|__[^_\n]+__"),
 )
+_ACTION_VERBS = r"(?:press|click|push|pull|open|close|break|destroy|place|enter|leave|use|touch|activate)"
+_NUMBERED_PROHIBITION = re.compile(
+    r"(?<![\w.])([0-9]{1,3})[.)]\s+(?:please\s+)?"
+    r"(?:do\s+not|don['’]t|never|you\s+(?:may|must)\s+not)\s+"
+    rf"(?:{_ACTION_VERBS}|modify|change)\b",
+    re.IGNORECASE,
+)
+_RULE_LABEL = re.compile(r"(?<![0-9.])([0-9]{1,3})[.．、)）](?![0-9])")
 _NEGATIVE_ACTION = re.compile(
     r"^\s*(?:please\s+)?(?:do\s+not|don't|never)\s+"
-    r"(?:press|click|push|pull|open|close|break|destroy|place|enter|leave|use|touch|activate)\b",
+    rf"{_ACTION_VERBS}\b",
     re.IGNORECASE,
 )
 _CHINESE_NEGATIVE = re.compile(r"不|勿|别|禁止|严禁|切忌|避免|以免|免得|免于|防止|杜绝|无需|不能|并非|绝非")
@@ -199,6 +208,34 @@ def component_attributes(raw: str, pointer: str) -> dict:
         return {}
 
 
+def numbered_prohibition_reason(source: str, target: str) -> str | None:
+    """A later rule or sentence cannot supply the missing prohibition."""
+    if source == target or not re.search(r"[\u4e00-\u9fff]", target):
+        return None
+    rules = list(_NUMBERED_PROHIBITION.finditer(source))
+    if not rules:
+        return None
+    labels = list(_RULE_LABEL.finditer(target))
+    sections = defaultdict(list)
+    for i, label in enumerate(labels):
+        end = labels[i + 1].start() if i + 1 < len(labels) else len(target)
+        sections[label[1]].append(target[label.end():end])
+    for rule in rules:
+        matches = sections[rule[1]]
+        if not matches:
+            # A standalone instruction can be translated without its list marker.
+            if labels or len(rules) != 1 or source[:rule.start()].strip():
+                return "instruction_negation"
+            matches = [target]
+        for section in matches:
+            sentence = re.split(r"[。！？!?；;]|[.]($|\s)", section.strip(), maxsplit=1)[0]
+            if not _CHINESE_NEGATIVE.search(sentence) and not _NUMBERED_PROHIBITION.match(
+                f"{rule[1]}. {sentence}"
+            ):
+                return "instruction_negation"
+    return None
+
+
 def candidate_content_reason(source: str, target: str) -> str | None:
     """Reject introduced protocol/Markdown wrappers and lost action negation."""
 
@@ -210,8 +247,12 @@ def candidate_content_reason(source: str, target: str) -> str | None:
         after = len(pattern.findall(target))
         if after > before:
             return "model_scaffolding"
+    if reason := instruction_reason(source, target):
+        return reason
+    if reason := numbered_prohibition_reason(source, target):
+        return reason
     if _NEGATIVE_ACTION.search(source) and re.search(r"[\u4e00-\u9fff]", target):
-        if not _CHINESE_NEGATIVE.search(target):
+        if not _CHINESE_NEGATIVE.search(target) and not equivalent_exception(source, target):
             return "instruction_negation"
     return None
 

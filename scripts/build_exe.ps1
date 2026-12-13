@@ -35,7 +35,10 @@ $fragmentAllowlist = Join-Path $assetDir "fragment-merge-allowlist.json"
 $glyphWidths = Join-Path $assetDir "glyph-widths.json"
 
 $bundle = if ($Mode -eq "onedir") { "--onedir" } else { "--onefile" }
+# Keep the delivery directory reserved for the single desktop executable.
+$destination = if ($Mode -eq "onefile" -and $Name -eq "mc汉化器") { "dist" } else { "build\diagnostics" }
 $pyiArgs = @(
+  "--distpath", $destination,
   "--noconfirm",
   "--clean",
   $bundle,
@@ -65,7 +68,7 @@ if ($LASTEXITCODE -ne 0) {
   throw "PyInstaller build failed."
 }
 if ($Mode -eq "onedir") {
-  Write-Host "Built dist\$name\$name.exe (directory bundle; ship the whole folder)"
+  Write-Host "Built $destination\$name\$name.exe (directory bundle; ship the whole folder)"
 } else {
-  Write-Host "Built dist\$name.exe"
+  Write-Host "Built $destination\$name.exe"
 }

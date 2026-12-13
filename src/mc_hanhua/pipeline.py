@@ -1481,6 +1481,7 @@ def _apply_desktop_choices(
     manual_targets,
     *,
     prefix="",
+    retry_plan=None,
     official_terms=None,
     translate_npc: bool = True,
     reviewed_keep_keys: ReviewedKeepKeys | None = None,
@@ -1489,6 +1490,17 @@ def _apply_desktop_choices(
     from .task_records import unit_key
     for unit in units:
         key = unit_key([], prefix + unit.file_path, unit.format, unit.locator, unit.source_text)
+        if retry_plan is not None:
+            retry_plan.prepare(unit, key)
+            if key not in retry_plan.selected:
+                row = retry_plan.rows[key]
+                if row["outcome"] == "written":
+                    target = row["final_target"]
+                    if (not should_send_to_ai(unit.policy) or target is None
+                            or _validated_candidate(unit, target, origin="retry", official_terms=official_terms) != target):
+                        raise ValueError("原译文未通过当前复用校验，无法安全补翻。")
+                    unit.final_target = target
+                continue
         npc_skip = (not translate_npc) and unit.metadata.get("display_kind") == "entity_display_name"
         reviewed_reason = (reviewed_keep_keys or {}).get(key)
         if key in skip_keys or npc_skip:
@@ -1565,6 +1577,31 @@ def _reuse_conflicts_official(unit: TextUnit, candidate: str, official_terms: Of
     return official_terms.validate_candidate(unit.source_text, candidate, key=key, role=_official_role_for_unit(unit)) is not None
 
 
+def _bind_split_terms(group, terms, memory, official_terms, font_overrides) -> set[str]:
+    """Prevent a partial memory hit from removing part of a name before grouping."""
+    from .quality import validate_reuse
+    from .sentence_protocol import split_names_present
+
+    participants = {i for term in terms for i in term.members}
+    signature = hashlib.sha256(json.dumps(terms, ensure_ascii=False).encode()).hexdigest()[:20]
+    cached = {}
+    for i in participants:
+        unit = group.units[i - 1]
+        previous = unit.metadata.get("glossary_context", "")
+        unit.metadata["glossary_context"] = f"{previous}/split:{signature}:{i}"
+        if unit.final_target is not None:
+            continue
+        target = memory.get(unit.source_text, quality_memory_context(unit))
+        if target is None or target == unit.source_text or (font_overrides and font_overrides.new_in(unit.source_text, target)):
+            continue
+        result = validate_reuse(unit, target)
+        if result.reason is None and result.normalized is not None and not _reuse_conflicts_official(unit, result.normalized, official_terms):
+            cached[i] = result.normalized
+    if len(cached) == len(participants) and split_names_present(terms, cached):
+        return set()
+    return {group.units[i - 1].id for i in participants}
+
+
 def translate_units(
     units: list[TextUnit],
     glossary: Glossary,
@@ -1606,14 +1643,24 @@ def translate_units(
     glossary.bind_units(units)
     reviewed_static = translator.name == "openai-compatible" and getattr(translator, "sentence_protocol_enabled", True)
     guarded_ids: set[str] = set()
-    if reviewed_static:
+    split_groups = []
+    skip_partial_memory: set[str] = set()
+    has_names = (any(e.note.startswith("auto:") for e in glossary.entries)
+                 or any(unit.metadata.get("map_glossary_entries") for unit in units))
+    if reviewed_static or has_names:
         from .semantic_review import checks_for
+        from .sentence_protocol import STATIC_CONTAINERS, instruction_blocks, split_terms
 
-        static_units = [unit for unit in units if semantic_owner(unit)[1] in {"book", "lore", "text-display"}
-                        and not policy_blocks_canonical_share(unit)]
+        static_units = [unit for unit in units if semantic_owner(unit)[1] in STATIC_CONTAINERS
+                        and not policy_blocks_canonical_share(unit) and unit.id not in protected_content]
         for group in build_translation_groups(static_units):
-            if checks_for(group):
+            for source, members in instruction_blocks(group):
+                for member in members:
+                    member.metadata["instruction_context"] = hashlib.sha256(source.encode("utf8")).hexdigest()[:16]
+            if reviewed_static and checks_for(group):
                 guarded_ids.update(unit.id for unit in group.units)
+            if has_names and (terms := split_terms(group, glossary)):
+                split_groups.append((group, terms))
     for unit in units:
         if unit.id in guarded_ids:
             unit.metadata["semantic_review_cache"] = True
@@ -1621,6 +1668,8 @@ def translate_units(
             unit.metadata.pop("semantic_review_cache", None)
         if unit.id in protected_content:
             apply_unit_policy(unit)
+    for group, terms in split_groups:
+        skip_partial_memory.update(_bind_split_terms(group, terms, memory, official_terms, font_overrides))
     assign_canonical_keys(units)
     from .passage_layout import PASSAGE_METADATA
     from .passage_revisions import revalidate_groups
@@ -1662,9 +1711,11 @@ def translate_units(
                     memory.put(unit.source_text, normalized, memory_context, "official")
                     reused += 1
                     continue
-        remembered = memory.get(unit.source_text, memory_context)
-        if remembered is None:
-            remembered = _lookup_book_locator_alias(memory, unit, memory_context)
+        remembered = None
+        if unit.id not in skip_partial_memory:
+            remembered = memory.get(unit.source_text, memory_context)
+            if remembered is None:
+                remembered = _lookup_book_locator_alias(memory, unit, memory_context)
         if remembered is not None and font_overrides and font_overrides.new_in(unit.source_text, remembered):
             remembered = None
         if remembered is not None and remembered == unit.source_text:
@@ -1681,7 +1732,7 @@ def translate_units(
                 continue
 
         exact = glossary.for_unit(unit).exact_match(unit.source_text)
-        if exact and unit.id not in guarded_ids:
+        if exact and unit.id not in guarded_ids and unit.id not in skip_partial_memory:
             normalized = _validated_candidate(unit, exact, origin="glossary", official_terms=official_terms)
             if normalized is not None:
                 unit.final_target = normalized
@@ -2012,7 +2063,6 @@ def translate_units(
             for unit in retry_units:
                 target = retry_targets.get(unit.id)
                 if target is None or target == unit.source_text:
-                    unit.metadata.pop("translation_status", None)
                     continue
                 normalized = _validated_candidate(unit, target, origin="model-retry", official_terms=official_terms)
                 if normalized is None:
@@ -2405,6 +2455,7 @@ def _process_nested_archives(
     official_terms: OfficialTermIndex | None = None,
     skip_unit_keys: set[str] | None = None,
     manual_targets: dict[str, str] | None = None,
+    retry_plan=None,
     reviewed_keep_keys: ReviewedKeepKeys | None = None,
     translate_npc: bool = True,
     task_root: Path | None = None,
@@ -2488,7 +2539,8 @@ def _process_nested_archives(
             # Archive identity first: memory keys built during translation must
             # already carry it, or sibling archives collide (B2).
             _mark_archive_identity(scan_result.text_units, archive_rel)
-            _apply_seed_targets(scan_result.text_units, nested_seeds)
+            if not retry_plan:
+                _apply_seed_targets(scan_result.text_units, nested_seeds)
             _apply_desktop_choices(
                 scan_result.text_units,
                 skip_unit_keys or set(),
@@ -2496,7 +2548,7 @@ def _process_nested_archives(
                 prefix=f"{archive_rel}!/",
                 official_terms=official_terms,
                 translate_npc=translate_npc,
-                reviewed_keep_keys=reviewed_keep_keys,
+                reviewed_keep_keys=reviewed_keep_keys, retry_plan=retry_plan,
             )
             groups_before = int(getattr(translator, "groups_completed", 0))
             if progress is not None:
@@ -2782,6 +2834,7 @@ def run_translation(
     official_terms_version: str | None = None,
     skip_unit_keys: set[str] | None = None,
     manual_targets: dict[str, str] | None = None,
+    retry: dict[str, str] | None = None,
     reviewed_keep_keys: ReviewedKeepKeys | None = None,
     translate_npc: bool = True,
     passage_revisions: list[dict[str, object]] | None = None,
@@ -2794,6 +2847,8 @@ def run_translation(
     task_root: Path | None = None,
     task_id: str = "",
     glossary_max_requests: int | None = None,
+    max_requests: int | None = None,
+    spending_limit: dict | None = None,
 ) -> TranslationReport:
     input_path = input_path.resolve()
     output_path = output_path.resolve()
@@ -2803,7 +2858,10 @@ def run_translation(
     last_progress: ProgressEvent | None = None
     bound_translator: object | None = None
     previous_ledger: object | None = None
-    run_ledger = RunCostLedger(run_id=task_id or None)
+    from .cost import SpendingLimit
+
+    spending = SpendingLimit(**spending_limit) if spending_limit is not None else None
+    run_ledger = RunCostLedger(run_id=task_id or None, max_requests=max_requests, spending=spending)
     if progress_callback is not None:
         user_progress_callback = progress_callback
 
@@ -2842,8 +2900,25 @@ def run_translation(
         # without a namespace their rows are interchangeable whenever a file
         # path and a source string coincide (B1).
         input_fingerprint = task_input_fingerprint(input_path)
+        retry_plan = None
+        if retry is not None:
+            from .retry import RetryPlan
+
+            if manual_targets or passage_revisions:
+                raise ValueError("请单独应用人工修订后再补翻。")
+            retry_plan = RetryPlan(retry, input_fingerprint)
+            passage_reflow = passage_sentence = False
+            auto_glossary = retry_plan.used_auto_glossary
+            glossary_max_requests = 0
+            seed_translations = {}
+            reviewed_keep_keys = {}
         memory = TranslationMemory(memory_path, namespace=input_fingerprint)
         translator = translator or translator_from_env()
+        if max_requests is not None or spending:
+            from .translator import GlossaryOnlyTranslator, OpenAICompatibleTransport
+
+            if not isinstance(translator, (GlossaryOnlyTranslator, OpenAICompatibleTransport)):
+                raise ValueError("当前翻译器不支持任务请求上限")
         if hasattr(translator, "cost_ledger"):
             bound_translator = translator
             previous_ledger = getattr(translator, "cost_ledger", None)
@@ -2863,14 +2938,15 @@ def run_translation(
             combined_seeds.update(seed_translations)
         scan_result = scan(working_root, registry, cancel_event=cancel_event, input_fingerprint=input_fingerprint)
         scan_result.text_units = _filter_excluded_units(scan_result.text_units, excluded_paths)
-        _apply_seed_targets(scan_result.text_units, combined_seeds)
+        if not retry_plan:
+            _apply_seed_targets(scan_result.text_units, combined_seeds)
         _apply_desktop_choices(
             scan_result.text_units,
             skip_unit_keys or set(),
             manual_targets or {},
             official_terms=official_index,
             translate_npc=translate_npc,
-            reviewed_keep_keys=reviewed_keep_keys,
+            reviewed_keep_keys=reviewed_keep_keys, retry_plan=retry_plan,
         )
         from .passage_revisions import adopt_passage_revisions, memory_records, stale_memory_ids
 
@@ -2878,7 +2954,7 @@ def run_translation(
         # switched off they are kept on disk and not used.
         # D's likewise; with a provider switched off its passages are not used.
         remembered, remembered_reflow, remembered_sentence = [], [], []
-        for item in memory_records(memory):
+        for item in ([] if retry_plan else memory_records(memory)):
             provider = item[1].get("provider")
             (remembered_reflow if provider == "reflow" else remembered_sentence if str(provider).startswith("sentence") else remembered).append(item)
         if not passage_reflow:
@@ -2902,6 +2978,7 @@ def run_translation(
             scanned=len(scan_result.text_units),
             filtered_counts=dict(scan_result.filtered_counts),
         )
+        used_auto_glossary = False
         if reviewed_artifact is not None:
             from .auto_glossary import apply_evidence_artifact
 
@@ -2924,6 +3001,9 @@ def run_translation(
             finally:
                 run_ledger.add_wall_ms("auto_glossary", int((time.monotonic() - ag_started) * 1000))
             emit_event(stage="auto_glossary", extra=auto_stats)
+            used_auto_glossary = auto_stats.get("source") in {"saved", "generated"}
+            if retry_plan and not used_auto_glossary:
+                raise ValueError("上轮自动术语缓存缺失或配置变化，请恢复原缓存和模型后补翻。")
             if auto_stats.get("source") == "failed":
                 message = auto_stats.get("pause_message") or (
                     "自动术语表尚未生成成功，已停止正文翻译；重试会复用成功的术语请求。"
@@ -3074,7 +3154,7 @@ def run_translation(
                 official_terms=official_index,
                 skip_unit_keys=skip_unit_keys,
                 manual_targets=manual_targets,
-                reviewed_keep_keys=reviewed_keep_keys,
+                reviewed_keep_keys=reviewed_keep_keys, retry_plan=retry_plan,
                 translate_npc=translate_npc,
                 task_root=task_root or (working_root / ".mc-hanhua"),
                 input_fingerprint=input_fingerprint,
@@ -3083,6 +3163,8 @@ def run_translation(
             if progress.archives_discovered > 0:
                 run_ledger.add_wall_ms("nested_archives", int((time.monotonic() - nested_started) * 1000))
         all_units = [*scan_result.text_units, *nested_units]
+        if retry_plan:
+            retry_plan.verify(all_units)
         if manual_targets:
             from .task_records import unit_key
             applied = {unit_key([], u.file_path, u.format, u.locator, u.source_text): u.final_target for u in all_units}
@@ -3160,6 +3242,9 @@ def run_translation(
             recoverable=blocked,
             progress=progress,
         )
+        report.used_auto_glossary = used_auto_glossary
+        if spending:
+            report.spending_summary = spending.summary()
         report.passage_revisions = passage_statuses
         report.passage_reflow = reflow_stats
         report.passage_sentence = {**sentence_stats, "outcomes": sentence_outcomes}
@@ -3327,14 +3412,15 @@ def translate_archive_to_file(
         # use their persistent cache beside the selected output file.
         if not run_kwargs.get("memory_path"):
             run_kwargs["memory_path"] = memory_path
-        run_kwargs.setdefault(
-            "seed_translations",
-            load_prior_translation_seeds(reports_dir, input_path, fallback_dirs=(legacy_cache_dir,)),
-        )
-        run_kwargs.setdefault(
-            "reviewed_keep_keys",
-            load_prior_reviewed_keep_keys(reports_dir, input_path, fallback_dirs=(legacy_cache_dir,)),
-        )
+        if not run_kwargs.get("retry"):
+            run_kwargs.setdefault(
+                "seed_translations",
+                load_prior_translation_seeds(reports_dir, input_path, fallback_dirs=(legacy_cache_dir,)),
+            )
+            run_kwargs.setdefault(
+                "reviewed_keep_keys",
+                load_prior_reviewed_keep_keys(reports_dir, input_path, fallback_dirs=(legacy_cache_dir,)),
+            )
         # The working directory deliberately lives beside the final archive. This avoids
         # cross-drive temp permissions and makes the final move an atomic same-volume rename.
         job_dir = Path(tempfile.mkdtemp(prefix="job-", dir=work_dir))

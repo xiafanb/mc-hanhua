@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from functools import cache
+from typing import NamedTuple
 
-from .content_safety import book_figure_prefixes, book_paragraphs, book_step_reason, display_container_identity
+from .content_safety import book_figure_prefixes, book_paragraphs, book_step_reason, display_container_identity, numbered_prohibition_reason
 from .glossary import Glossary
-from .models import TextUnit, TranslationGroup, structured_locator
+from .instruction_semantics import equivalent_exception, instruction_reason, is_instruction
+from .models import GlossaryEntry, TextUnit, TranslationGroup, structured_locator
 
-VERSION = "sentence-block-v3"
+VERSION = "sentence-block-v5"
 STATIC_CONTAINERS = {"sign", "text-display", "book", "lore"}
 _CONTINUATION_WORD = re.compile(r"(?i)\b(the|a|an|of|to|your|and|or|with|in|from|for|at|on|by|into)$")
 _KEY_PART = re.compile(r"\b(?:piece|part|fragment) of (?:the |a |an )?key\b", re.IGNORECASE)
@@ -39,6 +42,10 @@ def known_relations(group: TranslationGroup, run: list[int], source: str) -> tup
 
 
 def relation_reason(kind: str, target: str) -> str | None:
+    if kind == "rules":
+        # A later bullet can contain a valid prohibition of its own.
+        target = re.sub(r"^\s*(?:规则\s*[:：]?\s*)?[•●▪*-]?\s*", "", target)
+        target = re.split(r"[•●▪。！？]|\n\s*[-*]\s", target, maxsplit=1)[0]
     target = re.sub(r"\s+", "", target)
     if kind in {"key", "key_gate"} and not (
         "钥匙" in target and re.search(r"碎片|残片|一部分|一截|一片", target)
@@ -332,6 +339,19 @@ def reference_sources(group: TranslationGroup, masked: dict) -> list[str]:
     return [separator.join(masked[group.units[i - 1].id][0] for i in run) for run in blocks(group)]
 
 
+def instruction_blocks(group: TranslationGroup):
+    """Only multi-leaf static instructions need a separate audit and cache scope."""
+    if group.container_type not in STATIC_CONTAINERS:
+        return
+    separator = "" if group.container_type == "text-display" else " "
+    for run in blocks(group):
+        if len(run) > 1:
+            members = [group.units[i - 1] for i in run]
+            source = separator.join(unit.source_text for unit in members)
+            if is_instruction(source):
+                yield source, members
+
+
 def content_reason(group: TranslationGroup, targets: dict[str, str]) -> str | None:
     """Bounded complete-block checks; does not claim general semantic proof."""
     for run in blocks(group):
@@ -339,6 +359,10 @@ def content_reason(group: TranslationGroup, targets: dict[str, str]) -> str | No
         source = separator.join(group.units[i - 1].source_text for i in run)
         target = "".join(targets.get(group.units[i - 1].id, "") for i in run)
         if source != target and re.search(r"[\u4e00-\u9fff]", target):
+            if reason := instruction_reason(source, target):
+                return reason
+            if reason := numbered_prohibition_reason(source, target):
+                return reason
             for kind in known_relations(group, run, source):
                 if reason := relation_reason(kind, target):
                     return reason
@@ -347,20 +371,140 @@ def content_reason(group: TranslationGroup, targets: dict[str, str]) -> str | No
             if reason:
                 return reason
         if re.search(r"[\u4e00-\u9fff]", target) and re.search(r"(?i)\b(not|nothing|never|without)\b", source):
-            if not re.search(r"不|没|未|无|勿|别|禁止|严禁|切忌|避免|以免|免得|免于|防止|杜绝|并非|绝非", target):
+            if not equivalent_exception(source, target) and not re.search(r"不|没|未|无|勿|别|禁止|严禁|切忌|避免|以免|免得|免于|防止|杜绝|并非|绝非", target):
                 return "instruction_negation"
     return None
 
 
-def term_reason(group: TranslationGroup, targets: dict[str, str], glossary: Glossary) -> str | None:
-    """Enforce confirmed global names even when split across static leaves."""
-    auto = Glossary([e for e in glossary.entries if e.note.startswith("auto:")
+class SplitTerm(NamedTuple):
+    members: tuple[int, ...]
+    source: str
+    target: str
+
+
+def _confirmed(glossary: Glossary) -> Glossary:
+    return Glossary([e for e in glossary.entries if e.note.startswith("auto:")
                      and glossary.exact.get(e.source.lower()) == e.target])
+
+
+def _run_terms(group: TranslationGroup, run: list[int], auto: Glossary):
+    separator = " " if group.container_type in {"sign", "lore"} else ""
+    parts = [group.units[i - 1].source_text for i in run]
+    if separator:
+        # Layout rows often already include padding at the split.
+        parts = [text.strip(" \t") for text in parts]
+    source = separator.join(parts)
+    bounds = []
+    cursor = 0
+    for i, text in zip(run, parts, strict=True):
+        bounds.append((i, cursor, cursor + len(text)))
+        cursor += len(text) + len(separator)
+    for start, end, entry in auto.term_spans(source):
+        members = tuple(i for i, left, right in bounds if left < end and start < right)
+        yield SplitTerm(members, entry.source, entry.target)
+
+
+def _is_split(group: TranslationGroup, term: SplitTerm) -> bool:
+    if len(term.members) < 2:
+        return False
+    for i in term.members:
+        unit = group.units[i - 1]
+        meta = unit.metadata
+        context = str(meta.get("display_reading_context", ""))
+        # A color-anchored element must remain the final independent word.
+        if meta.get("lore_element_color") or meta.get("component_interactive") or "[动态显示内容]" in context:
+            return False
+        if context and group.container_type in {"book", "text-display"} and term.source.lower() not in context.lower():
+            # Filtering a non-writable leaf can create a spurious adjacency.
+            return False
+    return True
+
+
+def _scoped_splits(group: TranslationGroup, run: list[int], glossary: Glossary):
+    """A local decision must be the winning choice on every contributing leaf."""
+    scopes = {}
+    entries = {}
+    for i in run:
+        unit = group.units[i - 1]
+        rows = unit.metadata.get("map_glossary_entries")
+        if not rows:
+            continue
+        effective = glossary.for_unit(unit)
+        for row in rows:
+            entry = GlossaryEntry(**row)
+            key = (entry.source.lower(), entry.target)
+            if (not entry.note.startswith("auto:") or effective.exact.get(key[0]) != entry.target
+                    or glossary.exact.get(key[0]) == entry.target):
+                continue
+            entries[key] = entry
+            scopes.setdefault(key, set()).add(i)
+    for key, members in scopes.items():
+        if len(members) < 2:
+            continue
+        for term in _run_terms(group, run, Glossary([entries[key]])):
+            if _is_split(group, term) and members.issuperset(term.members):
+                yield term
+
+
+def split_terms(group: TranslationGroup, glossary: Glossary) -> list[SplitTerm]:
+    if group.container_type not in STATIC_CONTAINERS or len(group.units) < 2:
+        return []
+    auto = _confirmed(glossary)
+    result = []
     for run in blocks(group):
-        separator = " " if group.container_type in {"sign", "lore"} else ""
+        if len(run) < 2:
+            continue
+        result.extend(term for term in _run_terms(group, run, auto) if _is_split(group, term))
+        result.extend(_scoped_splits(group, run, glossary))
+    return result
+
+
+def joint_hint(group: TranslationGroup, glossary: Glossary) -> str:
+    """Give the first draft the same relation and name constraints as validation."""
+    advice = {
+        "place": "found in 后是发现地点，先连读地名再分行。可先写物品，再写‘发现于某地’，地名标记留在原编号，后半句只译一次。",
+        "key_gate": "物品是钥匙碎片，能开门的是完整的钥匙，不能写成碎片本身可以开门。",
+        "rules": "先写禁止的行为和限定目的，再写下一条规则。可写‘禁止通过…获取…’。动作引文应为具体行为，不能只引‘禁止’；不要添加原文没有的项目符号。",
+    }
+    lines = []
+    for run in blocks(group):
+        separator = "" if group.container_type == "text-display" else " "
         source = separator.join(group.units[i - 1].source_text for i in run)
-        _, mapping = auto._mask_glossary(source)
-        target = re.sub(r"\s+", "", "".join(targets.get(group.units[i - 1].id, "") for i in run))
-        if any(re.sub(r"\s+", "", value) not in target for value in mapping.values()):
+        for kind in known_relations(group, run, source):
+            if kind in advice:
+                lines.append(f"片段{run}：" + advice[kind])
+    terms = split_terms(group, glossary)
+    if terms:
+        lines.append("以下名称跨片段，按所列编号合读，译名须在这些编号内连续出现；保留各自标记、样式和事件。"
+                     + json.dumps(terms, ensure_ascii=False))
+    return "".join(line + "\n" for line in lines)
+
+
+def split_names_present(terms: list[SplitTerm], targets: dict[int, str]) -> bool:
+    """Each occurrence needs its own translation inside the contributing slots."""
+    required = Counter((term.members, re.sub(r"\s+", "", term.target)) for term in terms)
+    for (members, value), count in required.items():
+        local = "".join(targets.get(i, "") for i in members)
+        if re.sub(r"\s+", "", local).count(value) < count:
+            return False
+    return True
+
+
+def term_reason(group: TranslationGroup, targets: dict[str, str], glossary: Glossary) -> str | None:
+    """Enforce global names in their own block and split names at their occurrence."""
+    auto = _confirmed(glossary)
+    for run in blocks(group):
+        terms = list(_run_terms(group, run, auto))
+        terms.extend(_scoped_splits(group, run, glossary))
+        if not terms:
+            continue
+        local = [term for term in terms if _is_split(group, term)]
+        values = {i: targets.get(group.units[i - 1].id, "") for i in run}
+        if not split_names_present(local, values):
+            return "map_term_conflict"
+        split = {re.sub(r"\s+", "", term.target) for term in local}
+        required = Counter(re.sub(r"\s+", "", term.target) for term in terms)
+        target = re.sub(r"\s+", "", "".join(values.values()))
+        if any(target.count(value) < (count if value in split else 1) for value, count in required.items()):
             return "map_term_conflict"
     return None

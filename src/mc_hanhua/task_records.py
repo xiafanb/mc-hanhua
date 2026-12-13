@@ -226,6 +226,7 @@ class TaskManifest:
     report_path: str = ""
     event_log_path: str = ""
     last_error: str = ""
+    retry: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

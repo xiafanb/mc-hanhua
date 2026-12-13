@@ -480,6 +480,12 @@ class HtmlMainWindow(QMainWindow):
             if not self.controller.manual_targets:
                 return self.controller.snapshot(ok=False, error="没有可保存的修订。", toast="没有可保存的修订。")
             return self.controller.snapshot(ok=True, toast="草稿已保存，未修改现有包")
+        if command == "retry_units":
+            try:
+                retry = self.controller.prepare_retry(str(payload.get("mode", "")))
+            except ValueError as exc:
+                return self.controller.snapshot(ok=False, error=str(exc), toast=str(exc))
+            return self._start_translation(retry=retry)
         if command == "export_copy":
             return self._export_copy()
         if command == "restore_task":
@@ -662,7 +668,7 @@ class HtmlMainWindow(QMainWindow):
         self.scan_worker = None
         self.controller.busy = False
 
-    def _start_translation(self, *, resume: bool = False) -> dict:
+    def _start_translation(self, *, resume: bool = False, retry=None) -> dict:
         if self.controller.busy:
             return self.controller.snapshot(ok=False, error="已有任务在运行。")
         input_path = self.controller.input_path
@@ -700,6 +706,8 @@ class HtmlMainWindow(QMainWindow):
         self.controller.current_request_id = uuid4().hex
         self.controller.mark_task_started()
         options = self.controller.translation_options()
+        if retry:
+            options["retry"] = retry
         self.worker = TranslationWorker(input_path, output_path, translator, self.controller.max_ai(), options=options, resume=resume or self.controller.resume_pending)
         self.worker.records_loaded.connect(self._on_records)
         self.worker.progress.connect(self._on_progress)

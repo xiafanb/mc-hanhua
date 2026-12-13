@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import html as html_tools
 import json
+import math
 import os
 import time
 import urllib.error
@@ -13,6 +15,7 @@ from typing import Any
 from uuid import uuid4
 
 from mc_hanhua.archives import ARCHIVE_SUFFIXES
+from mc_hanhua.cost import Rates, forecast_text, parse_cap, scan_forecast
 from mc_hanhua.gui_support import _models_endpoint, _protect_text, _unprotect_text
 from mc_hanhua.map_version import default_output_path
 from mc_hanhua.models import (
@@ -22,6 +25,7 @@ from mc_hanhua.models import (
     summarize_failure_counts,
 )
 from mc_hanhua.quality import validate_contextual_target
+from mc_hanhua.retry import MODES
 from mc_hanhua.task_records import atomic_write_json, input_fingerprint, load_manifest
 from mc_hanhua.utils import UNREADABLE_TEXT_ERRORS
 from mc_hanhua.webui.present import (
@@ -155,6 +159,7 @@ class TaskController:
         self.state = "idle"
         self.input_path: Path | None = None
         self.output_path: Path | None = None
+        self.forecast = None
         self.translate_npc = True
         self.records: list[dict[str, Any]] = []
         self.logs: list[dict[str, str]] = []
@@ -279,6 +284,8 @@ class TaskController:
             "model": self.model(),
             "provider": self.provider(),
             "max_ai": self.config.get("max_ai", 0),
+            "max_requests": self.max_requests(),
+            "max_cost": self.max_cost(),
             "ai_workers": self.workers(),
             "quality_policy_version": 1,
             "remember_api_key": remember_api_key,
@@ -320,6 +327,41 @@ class TaskController:
         except (TypeError, ValueError):
             value = 1
         return min(6, max(1, value))
+
+    def max_cost(self) -> str | None:
+        raw = self.config.get("max_cost")
+        try:
+            cap = parse_cap(raw)
+            return format(cap, "f") if cap else ("0" if cap is not None else None)
+        except ValueError:
+            return "0"
+
+    def forecast_line(self) -> str:
+        price = model_price_for(self.config.get("model_prices"), self.model())
+        text = forecast_text(self.forecast, price)
+        cap = self.max_cost()
+        if cap == "0" or self.max_requests() == 0:
+            return "本次禁止模型请求。 " + text
+        if cap:
+            try:
+                rates = Rates.read(price)
+            except ValueError:
+                return "金额上限缺少有效单价，无法开始。 " + text
+            if self.forecast:
+                a, b, c, d = self.forecast
+                if rates.amount(b, d) > parse_cap(cap):
+                    return f"可能超过上限 {cap} {rates.currency}。 " + text
+            return f"上限 {cap} {rates.currency} · " + text
+        return text
+
+    def max_requests(self) -> int | None:
+        limit = self.config.get("max_requests")
+        # Damaged saved settings must never silently enable unlimited spending.
+        return limit if limit is None or self._valid_request_limit(limit) else 0
+
+    @staticmethod
+    def _valid_request_limit(limit: object) -> bool:
+        return type(limit) is int and 0 <= limit <= 999_999_999
 
     def max_ai(self) -> int | None:
         try:
@@ -377,6 +419,8 @@ class TaskController:
             self.translate_npc = previous
             self.config["translate_npc"] = previous
             return self._reject(f"偏好保存失败：{exc}")
+        if previous != self.translate_npc:
+            self.forecast = None
         for record in self.records:
             preference_keep = (not self.translate_npc) and record.get("display_kind") == "entity_display_name" and record.get("policy") == POLICY_TRANSLATABLE
             record["preference_keep"] = preference_keep
@@ -561,6 +605,13 @@ class TaskController:
     def apply_connection(self, payload: dict[str, Any]) -> dict[str, Any]:
         if self.busy:
             return self._reject("任务进行中，不能修改连接配置。")
+        limit = payload.get("max_requests", self.max_requests())
+        if limit is not None and not self._valid_request_limit(limit):
+            return self._reject("请求上限请填最多 9 位非负整数，留空不限。")
+        try:
+            cap = parse_cap(payload.get("max_cost", self.max_cost()))
+        except ValueError as exc:
+            return self._reject(str(exc))
         previous_config = dict(self.config)
         previous_key = self.api_key
         previous_unavailable = self._key_unavailable
@@ -613,10 +664,12 @@ class TaskController:
                     continue
                 try:
                     value = float(raw)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
+                    self.config = previous_config
                     return self._reject("模型单价必须是数字。")
-                if value < 0:
-                    return self._reject("模型单价不能为负数。")
+                if not math.isfinite(value) or value < 0:
+                    self.config = previous_config
+                    return self._reject("模型单价不能为负数或非有限值。")
                 entry[target_key] = value
             currency = str(payload.get("price_currency") or entry.get("currency") or "CNY")
             entry["currency"] = "USD" if currency.upper() == "USD" else "CNY"
@@ -626,6 +679,14 @@ class TaskController:
                 prices.pop(model, None)
             self.config["model_prices"] = prices
 
+        if cap:
+            try:
+                Rates.read(model_price_for(self.config.get("model_prices"), self.model()))
+            except ValueError as exc:
+                self.config = previous_config
+                return self._reject(str(exc))
+        self.config["max_cost"] = format(cap, "f") if cap is not None else None
+        self.config["max_requests"] = limit
         candidate_key = previous_key
         candidate_unavailable = previous_unavailable
         endpoint_changed = self.credential_endpoint() != previous_endpoint
@@ -666,6 +727,8 @@ class TaskController:
             or self.credential_endpoint() != previous_endpoint
         ):
             self._credential_version = previous_version + 1
+        if self.provider() != previous_config.get("provider", "chat"):
+            self.forecast = None
         self._log("连接设置已保存。")
         return self.snapshot(ok=True, toast="已应用连接配置")
 
@@ -858,6 +921,11 @@ class TaskController:
     # ------------------------------------------------------------------
 
     def mark_task_started(self) -> None:
+        if self.max_cost() is not None:
+            price = model_price_for(self.config.get("model_prices"), self.model()) or {}
+            self._log(f"本次运行金额上限 {self.max_cost()} {price.get('currency', 'CNY')}，按请求预留，继续时重置。", kind="stage")
+        if self.max_requests() is not None:
+            self._log(f"本次运行最多发起 {self.max_requests()} 次 AI 请求，含术语、审校和重试。", kind="stage")
         self.task_started_mono = time.monotonic()
         self.task_elapsed_ms = 0
         self.last_usage = {}
@@ -1000,6 +1068,9 @@ class TaskController:
     def on_scan_result(self, result: Any) -> dict[str, Any]:
         self.records = present_scan_result(result, translate_npc=self.translate_npc)
         self._reload_manual_targets()
+        eligible = [u for u, r in zip(result.text_units, self.records, strict=False)
+                    if r["will_send_ai"] and not r["target"] and not u.metadata.get("content_preservation")]
+        self.forecast = scan_forecast(eligible, self.provider() == "qwen-mt")
         self.state = "scanned"
         self.percent = 18
         self.stage_index = 0
@@ -1009,6 +1080,7 @@ class TaskController:
         self.status_desc = f"扫描完成：{scanned} 条文本。" if scanned else "未找到可翻译文本。"
         self.busy = False
         self._log(self.status_desc, kind="stage")
+        self._log(self.forecast_line(), kind="stage")
         return self.snapshot(ok=True, view="preview")
 
     def _reload_manual_targets(self) -> None:
@@ -1158,6 +1230,8 @@ class TaskController:
             self._log_passage_sentence(report)
             notify_detail = " · ".join(part for part in (f"输出 {report.output_path.name}", unfinished_note(unfinished)) if part)
             notify = self._terminal_notify("complete", notify_detail, title=self.status_title if unfinished else "")
+        if report.spending_summary.get("warning"):
+            self._log(report.spending_summary["warning"], level="error", kind="stage")
         self._accumulate_session()
         return self.snapshot(ok=True, notify=notify)
 
@@ -1337,6 +1411,7 @@ class TaskController:
         reason = validate_contextual_target(source, target)
         if not target.strip() or reason:
             return self._reject(f"译文校验失败：{reason or '不能为空'}")
+        self.forecast = None
         self.manual_targets[unit_id] = target
         record["target"] = target
         record["tag"] = "手工修订"
@@ -1353,7 +1428,27 @@ class TaskController:
             self._log("已保存修订草稿；输出包尚未更改。")
         return self.snapshot(ok=True, toast="已保存草稿，未修改现有包")
 
+    def retry_counts(self) -> dict[str, int]:
+        report = self.last_report
+        if (self.busy or self.state != "complete" or not report or not report.task_id
+                or not report.input_fingerprint or not report.report_path or self.manual_targets
+                or self.queue or report.audit_blocked or report.publication_status != "published"):
+            return {}
+        return {mode: sum(report.unit_outcomes.get(k, 0) for k in kinds) for mode, kinds in MODES.items()}
+
+    def prepare_retry(self, mode: str) -> dict[str, str]:
+        report = self.last_report
+        if not report or not self.retry_counts().get(mode):
+            raise ValueError("请先完成当前任务并处理修订或队列，再选择待补翻的分类。")
+        if not Path(report.report_path).is_file():
+            raise ValueError("找不到上轮完整报告，无法补翻。")
+        path = report.output_path
+        self.output_path = unique_output_path(path.with_name(f"{path.stem}_补翻{path.suffix}"))
+        return {"path": str(report.report_path), "task_id": report.task_id, "mode": mode}
+
     def summary_payload(self) -> dict[str, Any]:
+        if self.state == "scanned":
+            return {"ready": False, "html": f"<p>{self.forecast_line()}</p>"}
         if self.last_report is None:
             return {"ready": False, "html": "<p>任务尚未完成。完成后可查看统计与保留原因。</p>"}
         report = self.last_report
@@ -1381,6 +1476,15 @@ class TaskController:
             usage_missing_requests=missing_count,
         )
         cost_summary = estimate_cost_breakdown(breakdown_data, self.config.get("model_prices"))
+        budget = report.spending_summary
+        if budget:
+            values = {k: html_tools.escape(str(v)) for k, v in budget.items()}
+            run_line += (f"<p>预算已计入（含未结算预留） {values.get('accounted')} / "
+                         f"{values.get('limit')} {values.get('currency')}。{values.get('warning', '')}</p>")
+        labels = {"written": "已写入", "pending": "待译", "request_failed": "请求失败",
+                  "candidate_rejected": "候选拒绝", "writeback_failed": "写回失败",
+                  "intentional_keep": "主动保留", "mechanism_locked": "机制保护", "source_preserved": "其他原文保留"}
+        account = " · ".join(f"{label} {int(report.unit_outcomes.get(key, 0))}" for key, label in labels.items())
         hint = unfinished_review_hint(unfinished_units(report))
         unfinished_line = f"<p>{hint}。</p>" if hint else ""
         html = (
@@ -1388,13 +1492,15 @@ class TaskController:
             f"{run_line}"
             f"{breakdown_html}"
             f"{unfinished_line}"
-            f"<p>待处理问题 {self.stats.get('issues', 0)}。保存草稿不会改现有包；生成修订副本会重新审计并另存。</p>"
+            + (f"<p>翻译完整性 · {account}</p>" if report.unit_outcomes else "")
+            + f"<p>待处理问题 {self.stats.get('issues', 0)}。保存草稿不会改现有包；生成修订副本会重新审计并另存。</p>"
             f"<p>输出：{report.output_path}</p>"
         )
         detail = str(metrics.get("usage_detail") or "")
         return {
             "ready": True,
             "html": html,
+            "retry": self.retry_counts(),
             "output": str(report.output_path),
             "usage_detail": detail,
             "cost_breakdown": cost_summary,
@@ -1414,6 +1520,11 @@ class TaskController:
     def translation_options(self) -> dict[str, Any]:
         skip = npc_skip_keys(self.records, self.translate_npc)
         options: dict[str, Any] = {"skip_unit_keys": skip, "translate_npc": self.translate_npc}
+        if self.max_cost() is not None:
+            options["spending_limit"] = {"limit": self.max_cost(), "model": self.model(),
+                                         "price": model_price_for(self.config.get("model_prices"), self.model())}
+        if self.max_requests() is not None:
+            options["max_requests"] = self.max_requests()
         if self.passage_sentence:
             options["passage_sentence"] = True
             if self.passage_names:
@@ -1446,7 +1557,7 @@ class TaskController:
             "task_id": self.task_id,
             "state": self.state,
             "status_title": self.status_title,
-            "status_desc": self.status_desc,
+            "status_desc": self.forecast_line() if self.state == "scanned" else self.status_desc,
             "percent": self.percent,
             "stage_text": self.stage_text,
             "stage_index": self.stage_index,
@@ -1464,6 +1575,9 @@ class TaskController:
                 "provider": self.provider(),
                 "workers": self.workers(),
                 "max_ai": self.config.get("max_ai", 0),
+                "max_requests": self.max_requests(),
+                "max_cost": self.max_cost(),
+                "model_prices": self.config.get("model_prices", {}),
                 "remember_api_key": bool(self.config.get("remember_api_key")),
                 "has_api_key": bool(self.api_key),
                 "key_state": self.key_state(),

@@ -214,26 +214,40 @@
     </div>
 
     <div class="form-row">
-      <label for="connWorkers">并发数</label>
-      <input id="connWorkers" type="number" value="1" min="1" max="6">
+      <div class="form-grid">
+        <div class="form-row">
+          <label for="connWorkers">并发数</label>
+          <input id="connWorkers" type="number" value="1" min="1" max="6">
+        </div>
+        <div class="form-row">
+          <label for="connMaxRequests">每次运行请求上限</label>
+          <input id="connMaxRequests" type="text" inputmode="numeric" pattern="[0-9]{1,9}" title="请输入最多 9 位非负整数，留空不限" placeholder="留空不限，0 禁用请求" aria-describedby="requestLimitHint">
+        </div>
+      </div>
+      <p class="note" id="requestLimitHint">术语、翻译、审校和重试共用额度。用完后暂停，继续或开始下一项时重新计数。</p>
     </div>
 
     <details class="section">
-      <summary>扩展项</summary>
+      <summary>单价、金额上限与扩展项</summary>
       <div class="body">
         <div class="form-row">
-          <label for="connMaxAi">最大 AI 翻译文本组数</label>
+          <label for="connMaxAi">最大 AI 翻译文本组数（0 不限）</label>
           <input id="connMaxAi" type="number" value="0" min="0">
         </div>
         <div class="form-grid">
           <div class="form-row">
             <label for="connPriceIn">输入单价（每百万 Token）</label>
-            <input id="connPriceIn" type="number" placeholder="留空不估算">
+            <input id="connPriceIn" type="number" step="any" min="0" placeholder="留空不估算">
           </div>
           <div class="form-row">
             <label for="connPriceOut">输出单价（每百万 Token）</label>
-            <input id="connPriceOut" type="number" placeholder="留空不估算">
+            <input id="connPriceOut" type="number" step="any" min="0" placeholder="留空不估算">
           </div>
+        </div>
+        <div class="form-row">
+          <label for="connMaxCost">每次运行金额上限（按下方币种）</label>
+          <input id="connMaxCost" type="text" inputmode="decimal" pattern="[0-9]{1,9}([.][0-9]{1,6})?" placeholder="留空不限，0 禁用请求" aria-describedby="amountHint">
+          <p class="note" id="amountHint">按模型单价预留。开启后，未指定输出长度的请求最多输出 4096 Token。余额不足或用量不全时暂停后续请求。继续或开始下一项时重置额度。实际账单以服务商为准。</p>
         </div>
         <div class="form-row">
           <label for="connCurrency">币种</label>

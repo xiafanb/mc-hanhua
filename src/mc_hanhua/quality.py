@@ -31,9 +31,9 @@ from .utils import PLACEHOLDER_RE, normalize_layout_newlines, peel_text_edges, p
 #: Rule generation for every stored candidate.  Raised whenever the gate's
 #: acceptance changes, so rows written under an older grammar become unreachable
 #: instead of answering a rule set they were never judged by.
-QUALITY_CACHE_VERSION = "context-v9"
-BOOK_CACHE_VERSION = "book-context-v4"
-LAYOUT_CACHE_VERSION = "layout-v5"
+QUALITY_CACHE_VERSION = "context-v10"
+BOOK_CACHE_VERSION = "book-context-v5"
+LAYOUT_CACHE_VERSION = "layout-v6"
 #: Name of the input-version-scoped translation memory. The rule generation is
 #: part of the file name (as it is part of every context key) because rows
 #: written under an older grammar are unreachable and must not look like a
@@ -131,6 +131,8 @@ def quality_memory_context(unit: TextUnit) -> str:
     if container in {"sign", "text-display", "book", "lore"}:
         from .sentence_protocol import VERSION
         context = f"{version}|{unit.file_path}|{unit.format}|{owner}|{VERSION}|{unit.context}"
+    if unit.metadata.get("instruction_context"):
+        context += "|instruction-v1:" + unit.metadata["instruction_context"]
     if unit.metadata.get("semantic_review_cache"):
         context += "|semantic-review-v2"
     # Nested archives share in-archive file paths; without the chain in the
@@ -534,7 +536,9 @@ def unit_outcome_status(unit: TextUnit) -> str:
         # a deliberate keep, not a missing translation: the pipeline must not
         # apply or cache the unchanged text, so without this marker the unit is
         # indistinguishable from one that never produced a candidate.
-        return INTENTIONAL_KEEP if unit.metadata.get(INTENTIONAL_KEEP) else "pending"
+        if unit.metadata.get(INTENTIONAL_KEEP):
+            return INTENTIONAL_KEEP
+        return "request_failed" if unit.metadata.get("translation_status") == "request_failed" else "pending"
     if unit.final_target == unit.source_text:
         return "source_preserved"
     if unit.metadata.get("writeback_status") in {"changed", "unchanged"} or looks_like_chinese_target(unit.final_target):

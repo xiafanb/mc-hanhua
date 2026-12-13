@@ -4,6 +4,7 @@ import csv
 import hashlib
 import json
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 from .font_overrides import FontOverrides
@@ -153,43 +154,18 @@ class Glossary:
         """
 
         mapping: dict[str, str] = {}
-        if not text or not self.entries:
-            return text, mapping
-        branches: list[tuple[GlossaryEntry, str]] = []
-        for entry in reversed(self.entries):
-            source = entry.source
-            if not source or len(source) < 2:
-                continue
-            if source == "End" and "dimension" in (entry.note or "").lower():
-                # Dimension End must not mask ordinary narrative "end".
-                continue
-            if re.fullmatch(r"[A-Za-z0-9 ]+", source):
-                pattern = rf"\b{re.escape(source)}\b"
-            else:
-                pattern = re.escape(source)
-            if entry.note.startswith("auto:"):
-                pattern = f"(?i:{pattern})"
-            branches.append((entry, pattern))
-        if not branches:
-            return text, mapping
-        # Highest priority wins at each position; ties resolve to the longest
-        # source so a more specific phrase is not shadowed by its prefix.
-        # Sort before compiling: match.lastindex indexes the pattern's groups.
-        branches.sort(key=lambda item: (-item[0].priority, -len(item[0].source)))
-        combined = re.compile("|".join(f"({pattern})" for _entry, pattern in branches))
         pieces: list[str] = []
         cursor = 0
         index = 0
-        for match in combined.finditer(text):
-            pieces.append(text[cursor : match.start()])
-            entry = branches[match.lastindex - 1][0]
+        for start, end, entry in self.term_spans(text):
+            pieces.append(text[cursor:start])
             token = f"{{term{index}}}"
             while token in text:
                 index += 1
                 token = f"{{term{index}}}"
             pieces.append(token)
             mapping[token] = entry.target
-            cursor = match.end()
+            cursor = end
             index += 1
         if not mapping:
             return text, mapping
@@ -214,3 +190,32 @@ class Glossary:
             else:
                 translated = translated.replace(entry.source, entry.target)
         return translated
+
+    def term_spans(self, text: str) -> Iterator[tuple[int, int, GlossaryEntry]]:
+        """Yield non-overlapping glossary matches using the masking precedence."""
+        if not text or not self.entries:
+            return
+        branches: list[tuple[GlossaryEntry, str]] = []
+        for entry in reversed(self.entries):
+            source = entry.source
+            if not source or len(source) < 2:
+                continue
+            if source == "End" and "dimension" in (entry.note or "").lower():
+                # Dimension End must not mask ordinary narrative "end".
+                continue
+            if re.fullmatch(r"[A-Za-z0-9 ]+", source):
+                pattern = rf"\b{re.escape(source)}\b"
+            else:
+                pattern = re.escape(source)
+            if entry.note.startswith("auto:"):
+                pattern = f"(?i:{pattern})"
+            branches.append((entry, pattern))
+        if not branches:
+            return
+        # Highest priority wins at each position; ties resolve to the longest
+        # source so a more specific phrase is not shadowed by its prefix.
+        # Sort before compiling: match.lastindex indexes the pattern's groups.
+        branches.sort(key=lambda item: (-item[0].priority, -len(item[0].source)))
+        combined = re.compile("|".join(f"({pattern})" for _entry, pattern in branches))
+        for match in combined.finditer(text):
+            yield match.start(), match.end(), branches[match.lastindex - 1][0]

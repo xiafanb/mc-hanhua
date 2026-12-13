@@ -27,7 +27,7 @@ from .text_components import (
 
 #: Bump on any change to passage boundaries, legal breaks or checks: stored
 #: passage records written under another version are discarded.
-PASSAGE_RULE_VERSION = 2
+PASSAGE_RULE_VERSION = 3
 PASSAGE_METADATA = "passage_layout"
 
 _NON_TEXT_KEYS = ("score", "selector", "nbt", "keybind", "translate")

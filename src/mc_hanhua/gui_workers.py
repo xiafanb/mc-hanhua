@@ -95,11 +95,16 @@ class TranslationWorker(QThread):
                     self.resume = previous.state == "paused"
                 if self.resume:
                     old = load_manifest(self.manifest_path)
+                    if self.options.get("retry") and self.options["retry"] != old.retry:
+                        raise ValueError("已有暂停任务，请先恢复该任务或更换输出路径。")
+                    if old.retry:
+                        self.options["retry"] = old.retry
                     if old.input_fingerprint != fingerprint or old.input_path != str(self.input_path.resolve()):
                         raise ValueError("输入已变化，不能继续旧任务；请重新选择输入开始新任务。")
                 now = datetime.now(UTC).isoformat()
                 self.manifest = TaskManifest(self.output_path.name, str(self.input_path.resolve()), fingerprint,
-                                             str(self.output_path.resolve()), "running", now, now)
+                                             str(self.output_path.resolve()), "running", now, now,
+                                             retry=self.options.get("retry", {}))
                 save_manifest(self.manifest_path, self.manifest)
             callback = self.progress.emit
             if self.input_path.is_file() and self.output_path.suffix.lower() in ARCHIVE_SUFFIXES:

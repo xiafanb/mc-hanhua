@@ -376,6 +376,8 @@ function applySnapshot(data) {
     renderProviderHint();
     $("connWorkers").value = connection.workers || 1;
     $("connMaxAi").value = connection.max_ai || 0;
+    $("connMaxRequests").value = connection.max_requests ?? "";
+    $("connMaxCost").value = connection.max_cost ?? "";
     $("connRemember").checked = !!connection.remember_api_key;
     const price = connection.price || {};
     $("connPriceIn").value = price.input_per_m != null ? price.input_per_m : "";
@@ -626,8 +628,24 @@ document.addEventListener("click", (event) => {
     return;
   }
   if (event.target.id === "closeConnection") {
+    const limit = $("connMaxRequests");
+    if (!limit.reportValidity()) return;
+    const maxRequests = limit.value === "" ? null : Number(limit.value);
+    const cap = $("connMaxCost");
+    const rates = [$("connPriceIn"), $("connPriceOut")];
+    cap.setCustomValidity("");
+    if (Number(cap.value) > 0 && (rates.some(el => !el.value) || rates.every(el => Number(el.value) === 0))) {
+      cap.setCustomValidity("请填完整的输入、输出单价，至少一项大于 0。");
+    }
+    for (const field of [...rates, cap]) {
+      if (!field.checkValidity()) {
+        field.closest("details").open = true;
+        field.reportValidity();
+        return;
+      }
+    }
     $("connection").close();
-    call("apply_connection", {base_url: $("connUrl").value, model: $("connModel").value, provider: $("connProvider").value, workers: Number($("connWorkers").value), max_ai: Number($("connMaxAi").value), api_key: $("connKey").value, remember_api_key: $("connRemember").checked, price_input: $("connPriceIn").value, price_output: $("connPriceOut").value, price_currency: $("connCurrency").value});
+    call("apply_connection", {base_url: $("connUrl").value, model: $("connModel").value, provider: $("connProvider").value, workers: Number($("connWorkers").value), max_ai: Number($("connMaxAi").value), max_requests: maxRequests, max_cost: cap.value || null, api_key: $("connKey").value, remember_api_key: $("connRemember").checked, price_input: $("connPriceIn").value, price_output: $("connPriceOut").value, price_currency: $("connCurrency").value});
     // A05: a typed key must not linger in the field after it was applied.
     $("connKey").value = "";
     return;
@@ -674,6 +692,10 @@ document.addEventListener("click", (event) => {
     return;
   }
   if (event.target.id === "copyDraft") { call("save_draft", {}); return; }
+  if (event.target.id === "retryPending" || event.target.id === "retryFailed") {
+    call("retry_units", {mode: event.target.id === "retryPending" ? "pending" : "failed"});
+    $("summaryDialog").close(); return;
+  }
   if (event.target.id === "makeCopy") { call("export_copy", {}); $("summaryDialog").close(); return; }
   if (event.target.id === "openReport") { call("open_report", {}); return; }
   if (event.target.id === "openWorkspace") { call("open_workspace", {}); return; }
@@ -748,7 +770,16 @@ $("out").addEventListener("change", () => call("set_output_text", {path: $("out"
 
 // Model list popup: full fetched list, themed, filterable as you type.
 $("modelToggle").addEventListener("click", () => { if ($("modelList").hidden) openModelList(); else closeModelList(); });
+function selectModelPrice() {
+  const connection = ui.snapshot?.connection || {};
+  const price = connection.model_prices?.[$("connModel").value] || {};
+  $("connPriceIn").value = price.input_per_m ?? "";
+  $("connPriceOut").value = price.output_per_m ?? "";
+  $("connCurrency").value = price.currency || connection.price?.currency || "CNY";
+}
 $("connProvider").addEventListener("change", applyProviderDefaults);
+$("connProvider").addEventListener("change", selectModelPrice);
+$("connModel").addEventListener("input", selectModelPrice);
 $("connModel").addEventListener("focus", openModelList);
 $("connModel").addEventListener("input", () => { if (!$("modelList").hidden) renderModelList(); });
 $("modelList").addEventListener("mousedown", (event) => {
@@ -756,6 +787,7 @@ $("modelList").addEventListener("mousedown", (event) => {
   if (!item) return;
   event.preventDefault();
   $("connModel").value = item.dataset.model;
+  selectModelPrice();
   closeModelList();
 });
 document.addEventListener("mousedown", (event) => {
@@ -788,8 +820,12 @@ function renderSummary() {
   const summary = (ui.snapshot && ui.snapshot.summary) || {};
   const recovery = (ui.snapshot && ui.snapshot.recovery) || {};
   const blocked = ui.snapshot && (ui.snapshot.state === "blocked" || recovery.available);
+  const retry = summary.retry || {};
+  const actions = (retry.pending ? '<button type="button" id="retryPending">仅补翻待译（' + retry.pending + '）</button> ' : "")
+    + (retry.failed ? '<button type="button" id="retryFailed">仅重试失败（' + retry.failed + '）</button>' : "");
   $("summaryText").innerHTML = (summary.html || "<p>任务尚未完成。完成后可查看统计与保留原因。</p>")
     + (blocked ? "<p>译文已暂存；发布被阻止。</p><p><button type=\"button\" id=\"openReport\">打开报告</button> <button type=\"button\" id=\"openWorkspace\">打开工作目录</button> <button type=\"button\" id=\"openBlocked\">查看阻断项</button></p>" : "")
+    + (actions && !blocked ? "<p>补翻会另存副本，沿用当前请求上限，可能产生费用。失败项包括请求失败、候选拒绝和写回失败。</p><p>" + actions + "</p>" : "")
     + (summary.ready ? "<p><button type=\"button\" id=\"copyDraft\">保存草稿</button> <button type=\"button\" id=\"makeCopy\">生成修订副本</button></p>" : "");
 }
 

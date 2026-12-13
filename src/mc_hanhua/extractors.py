@@ -1078,28 +1078,46 @@ def _collect_nbt_units(
 
     walk(root)
 
-    def visible(tag):
+    from .content_safety import complete_component_context
+
+    def visible(tag, *, encoded=False):
         if tag.type_id == TAG_STRING:
+            if encoded and tag.value.lstrip().startswith(("{", "[", '"')):
+                text = complete_component_context(tag.value)
+                if text is not None:
+                    return text
             return tag.value
         if tag.type_id == TAG_COMPOUND:
-            return ''.join(visible(tag.value[k]) for k in ('raw', 'text', '', 'extra', 'with') if k in tag.value)
+            if "raw" in tag.value:
+                return visible(tag.value["raw"], encoded=True)
+            body = "".join(visible(tag.value[k]) for k in ("text", "") if k in tag.value)
+            if any(key in tag.value for key in ("score", "selector", "nbt", "keybind", "translate")):
+                body += "[动态显示内容]"
+            return body + "".join(visible(tag.value[k]) for k in ("extra", "with") if k in tag.value)
         if tag.type_id == TAG_LIST:
-            return ''.join(visible(child) for _, child in iter_children(tag))
-        return ''
+            return "".join(visible(child) for _, child in iter_children(tag))
+        return ""
 
+    # Reuse each page's read-only text across its leaves and adjacent windows.
+    books = {}
+    windows = {}
     for unit in units:
-        locator = json.loads(unit.locator)
-        path = locator.get('path', [])
-        if 'pages' in path:
-            index = path.index('pages')
-            pages = get_tag(root, path[:index + 1])
-            page = int(path[index + 1])
-            context = []
-            for number, tag in iter_children(pages):
-                if abs(int(number) - page) <= 1:
-                    context.append(f'第{int(number) + 1}页：{visible(tag)}')
-            unit.metadata['book_reading_context'] = '\n'.join(context)
-            unit.metadata['book_page'] = page + 1
+        path = json.loads(unit.locator).get("path", [])
+        if "pages" not in path:
+            continue
+        index = path.index("pages")
+        if index + 1 >= len(path) or not isinstance(path[index + 1], int):
+            continue
+        owner = tuple(path[:index + 1])
+        page = path[index + 1]
+        if owner not in books:
+            pages = get_tag(root, list(owner))
+            books[owner] = {i: visible(tag, encoded=True) for i, tag in iter_children(pages) if isinstance(i, int)}
+        if (owner, page) not in windows:
+            texts = books[owner]
+            windows[owner, page] = tuple((i + 1, texts[i]) for i in range(page - 1, page + 2) if i in texts)
+        unit.metadata["book_reading_context"] = windows[owner, page]
+        unit.metadata["book_page"] = page + 1
     return units
 
 

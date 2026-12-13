@@ -47,6 +47,10 @@ FAILURE_REASON_LABELS = {
     "unexpected_error": "未分类错误",
     "meta_response": "模型元回复穿漏",
     "model_scaffolding": "译文含模型输出标记",
+    "instruction_quantity": "任务数量或上下限不符",
+    "instruction_order": "按钮操作顺序颠倒",
+    "instruction_condition": "开门前置条件缺失或颠倒",
+    "instruction_exception": "方块破坏规则的例外对象缺失或错误",
     "instruction_negation": "操作指令否定词丢失",
     "book_paragraphs": "书页段落缺失或合并",
     "book_figure": "书页图形或对齐被改动",
@@ -281,6 +285,8 @@ class TranslationReport:
     units_validation_failed: int = 0
     units_writeback_failed: int = 0
     unit_outcomes: dict[str, int] = field(default_factory=dict)
+    used_auto_glossary: bool = False
+    spending_summary: dict[str, str] = field(default_factory=dict)
     # Bounded, redacted filter details (file/path/source/reason).
     filtered_details: list[dict[str, Any]] = field(default_factory=list)
     filtered_detail_total: int = 0

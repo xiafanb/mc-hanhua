@@ -509,8 +509,14 @@ def _audit_display_content(result: AuditResult, root: Path, originals: list[Text
     """Reclassify source containers and inspect actual output, not candidate flags."""
     from .content_safety import candidate_content_reason, suspected_cipher_units
     from .extractors import LocatedTextReadError, read_located_text
-    from .quality import display_content_reason
+    from .instruction_semantics import instruction_reason
+    from .quality import build_translation_groups, display_content_reason, semantic_owner
+    from .sentence_protocol import STATIC_CONTAINERS, instruction_blocks
 
+    static = [u for u in originals if "!/" not in u.file_path and semantic_owner(u)[1] in STATIC_CONTAINERS]
+    instructions = [item for group in build_translation_groups(static) for item in instruction_blocks(group)]
+    watched = {id(u) for _, members in instructions for u in members}
+    observed = {}
     protected = suspected_cipher_units(originals)
     cache: dict[str, Any] = {}
     current_file = None
@@ -526,12 +532,22 @@ def _audit_display_content(result: AuditResult, root: Path, originals: list[Text
             if unit.id in protected:
                 result.issue("error", "content", unit.file_path, "无法核对疑似密码原文", locator=unit.locator, reason=exc.reason)
             continue  # Parseability and located-writeback have their own gates.
+        if id(unit) in watched:
+            observed[id(unit)] = actual
         if actual == unit.source_text:
             continue
         reason = ("puzzle_content" if unit.id in protected
                   else candidate_content_reason(unit.source_text, actual) or display_content_reason(unit, actual))
         if reason:
             result.issue("error", "content", unit.file_path, "显示文本未通过内容安全复验", locator=unit.locator, reason=reason)
+
+    for source, members in instructions:
+        if not all(id(u) in observed for u in members):
+            continue
+        target = "".join(observed[id(u)] for u in members)
+        if reason := instruction_reason(source, target):
+            first = members[0]
+            result.issue("error", "content", first.file_path, "分段指令语义不一致", locator=first.locator, reason=reason)
 
 
 def _iter_files(root: Path) -> list[Path]:

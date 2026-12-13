@@ -8,6 +8,7 @@ from typing import Any
 
 from mc_hanhua.models import FAILURE_REASON_LABELS, ProgressEvent, TranslationReport
 from mc_hanhua.policy import POLICY_IMMUTABLE_MATCH, POLICY_TRANSLATABLE, POLICY_UNKNOWN, should_send_to_ai
+from mc_hanhua.retry import FAILURES
 from mc_hanhua.task_records import make_problem_id, unit_key
 
 ROLE_LABELS = {
@@ -487,7 +488,7 @@ def stats_from_report(report: TranslationReport, records: list[dict[str, Any]] |
 # Outcomes that mean "a translatable text is still not translated in the
 # delivered output"; ``mechanism_locked``, ``source_preserved`` and
 # ``intentional_keep`` stay out because they are deliberate keeps.
-UNFINISHED_OUTCOMES = ("pending", "candidate_rejected", "writeback_failed")
+UNFINISHED_OUTCOMES = ("pending", *FAILURES)
 
 
 def _report_value(report: Any, name: str, default: Any = None) -> Any:
