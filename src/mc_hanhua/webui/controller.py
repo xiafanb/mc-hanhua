@@ -15,7 +15,7 @@ from typing import Any
 from uuid import uuid4
 
 from mc_hanhua.archives import ARCHIVE_SUFFIXES
-from mc_hanhua.cost import Rates, forecast_text, parse_cap, scan_forecast
+from mc_hanhua.cost import Rates, forecast_text, glossary_forecast, parse_cap, scan_forecast
 from mc_hanhua.gui_support import _models_endpoint, _protect_text, _unprotect_text
 from mc_hanhua.map_version import default_output_path
 from mc_hanhua.models import (
@@ -38,6 +38,7 @@ from mc_hanhua.webui.present import (
     format_amount,
     format_cost_breakdown_html,
     format_duration_ms,
+    glossary_display,
     issue_count,
     metrics_texts,
     model_price_for,
@@ -160,6 +161,8 @@ class TaskController:
         self.input_path: Path | None = None
         self.output_path: Path | None = None
         self.forecast = None
+        self.glossary_forecast = None
+        self.glossary_progress = {}
         self.translate_npc = True
         self.records: list[dict[str, Any]] = []
         self.logs: list[dict[str, str]] = []
@@ -225,6 +228,7 @@ class TaskController:
         self.active_usage_run_id = ""
         self.last_usage_seq = 0
         self.last_usage_breakdown = {}
+        self.glossary_progress = {}
         self.last_stage_wall_ms = {}
         self.stage_index = 0
         self._last_progress_stage = ""
@@ -339,6 +343,9 @@ class TaskController:
     def forecast_line(self) -> str:
         price = model_price_for(self.config.get("model_prices"), self.model())
         text = forecast_text(self.forecast, price)
+        terms = self.glossary_forecast if self.forecast else None
+        if terms:
+            text += " " + forecast_text(terms, price, glossary=True)
         cap = self.max_cost()
         if cap == "0" or self.max_requests() == 0:
             return "本次禁止模型请求。 " + text
@@ -349,6 +356,9 @@ class TaskController:
                 return "金额上限缺少有效单价，无法开始。 " + text
             if self.forecast:
                 a, b, c, d = self.forecast
+                if terms:
+                    b += terms[1]
+                    d += terms[3]
                 if rates.amount(b, d) > parse_cap(cap):
                     return f"可能超过上限 {cap} {rates.currency}。 " + text
             return f"上限 {cap} {rates.currency} · " + text
@@ -934,6 +944,7 @@ class TaskController:
         self.active_usage_run_id = ""
         self.last_usage_seq = 0
         self.last_usage_breakdown = {}
+        self.glossary_progress = {}
         self.last_stage_wall_ms = {}
         self.stage_index = 0
         self._last_progress_stage = ""
@@ -1063,7 +1074,10 @@ class TaskController:
         error_text = self._public_error(str(event.last_error or ""))
         if error_text and error_text != self._last_error_text:
             self._last_error_text = error_text
-            self._add_runtime_problem("unexpected_error", event, source=error_text)
+            reason = next((key for key in ("family_alignment_failed", "alignment_failed", "resolution_failed",
+                                            "discovery_failed", "coverage_failed", "definition_failed", "review_failed")
+                           if key in error_text), "unexpected_error")
+            self._add_runtime_problem(reason, event, source=error_text)
 
     def on_scan_result(self, result: Any) -> dict[str, Any]:
         self.records = present_scan_result(result, translate_npc=self.translate_npc)
@@ -1071,6 +1085,7 @@ class TaskController:
         eligible = [u for u, r in zip(result.text_units, self.records, strict=False)
                     if r["will_send_ai"] and not r["target"] and not u.metadata.get("content_preservation")]
         self.forecast = scan_forecast(eligible, self.provider() == "qwen-mt")
+        self.glossary_forecast = glossary_forecast(result.text_units) if self.provider() == "chat" else None
         self.state = "scanned"
         self.percent = 18
         self.stage_index = 0
@@ -1119,6 +1134,10 @@ class TaskController:
         return self.snapshot(ok=False, error=message)
 
     def on_progress(self, event: ProgressEvent) -> dict[str, Any]:
+        terms = event.glossary_progress
+        same_run = not event.usage_run_id or not self.active_usage_run_id or event.usage_run_id == self.active_usage_run_id
+        if terms and same_run and terms["seq"] >= self.glossary_progress.get("seq", 0):
+            self.glossary_progress = terms
         estimated = event.stage not in {"complete", "blocked", "failed"}
         self.percent = 99 if estimated and int(event.percent) >= 100 else max(0, min(100, int(event.percent)))
         self.status_title = STAGE_TITLES.get(event.stage, "正在处理")
@@ -1148,7 +1167,7 @@ class TaskController:
             detail.append(f"Token {usage_text}")
         if event.failure_counts:
             detail.append(f"失败 {summarize_failure_counts(event.failure_counts)}")
-        if event.last_error:
+        if event.last_error and event.last_error != event.message:
             detail.append(f"错误 {event.last_error}")
         if event.waiting_reason:
             detail.append(event.waiting_reason)
@@ -1165,7 +1184,7 @@ class TaskController:
         self.stats.update(self._metrics_texts())
         msg_text = str(event.message or "")
         is_glossary_msg = event.stage == "scan" and "术语" in msg_text
-        stage_key = f"{event.stage}:glossary" if is_glossary_msg else str(event.stage or "")
+        stage_key = f"glossary:{terms.get('step', '')}" if is_glossary_msg else str(event.stage or "")
         stage_changed = stage_key != self._last_progress_stage
         self._last_progress_stage = stage_key
         if event.last_error:
@@ -1185,6 +1204,7 @@ class TaskController:
 
     def on_completed(self, report: TranslationReport) -> dict[str, Any]:
         self.last_report = report
+        self.glossary_progress = getattr(report, "glossary_progress", {}) or self.glossary_progress
         self.busy = False
         self.stop_requested = False
         self.resume_pending = False
@@ -1285,6 +1305,9 @@ class TaskController:
     def load_report_records(self, payload: dict[str, Any]) -> dict[str, Any]:
         units = payload.get("units") or []
         report = payload.get("report") or {}
+        saved_terms = report.get("glossary_progress")
+        if isinstance(saved_terms, dict) and glossary_display(saved_terms, self.config.get("model_prices")):
+            self.glossary_progress = saved_terms
         records = []
         seen: set[str] = set()
         for item in units:
@@ -1446,11 +1469,17 @@ class TaskController:
         self.output_path = unique_output_path(path.with_name(f"{path.stem}_补翻{path.suffix}"))
         return {"path": str(report.report_path), "task_id": report.task_id, "mode": mode}
 
-    def summary_payload(self) -> dict[str, Any]:
+    def summary_payload(self, terms=None) -> dict[str, Any]:
+        if terms is None:
+            terms = glossary_display(self.glossary_progress, self.config.get("model_prices"))
+        term_html = terms.get("html", "")
         if self.state == "scanned":
             return {"ready": False, "html": f"<p>{self.forecast_line()}</p>"}
-        if self.last_report is None:
-            return {"ready": False, "html": "<p>任务尚未完成。完成后可查看统计与保留原因。</p>"}
+        if self.last_report is None or self.busy or self.state in {"paused", "failed"}:
+            breakdown = format_cost_breakdown_html(self.last_usage_breakdown, self.last_stage_wall_ms,
+                                                   self.config.get("model_prices"),
+                                                   usage_missing_requests=self.last_usage_missing_requests)
+            return {"ready": False, "html": term_html + breakdown or "<p>任务尚未完成。完成后可查看统计与保留原因。</p>"}
         report = self.last_report
         # 耗时/Token/费用也进摘要：运行中的指标行只是单行概览（2026-09-21 用户
         # 反馈它太占高度），完整数值在这里留档，任务结束后仍有据可查。
@@ -1490,7 +1519,7 @@ class TaskController:
         html = (
             f"<p>扫描 {report.scanned} · 已处理文本组 {report.groups_completed} · 已翻译文本 {report.units_translated}</p>"
             f"{run_line}"
-            f"{breakdown_html}"
+            f"{term_html}{breakdown_html}"
             f"{unfinished_line}"
             + (f"<p>翻译完整性 · {account}</p>" if report.unit_outcomes else "")
             + f"<p>待处理问题 {self.stats.get('issues', 0)}。保存草稿不会改现有包；生成修订副本会重新审计并另存。</p>"
@@ -1552,6 +1581,7 @@ class TaskController:
             has_input=self.input_path is not None,
             has_queue=bool(self.queue),
         )
+        terms = glossary_display(self.glossary_progress, self.config.get("model_prices"))
         payload: dict[str, Any] = {
             "ok": ok,
             "task_id": self.task_id,
@@ -1586,7 +1616,8 @@ class TaskController:
                 "price": model_price_for(self.config.get("model_prices"), self.model()),
             },
             "history": self.history_payload(),
-            "summary": self.summary_payload(),
+            "summary": self.summary_payload(terms),
+            "glossary": {k: v for k, v in terms.items() if k != "html"},
             "queue": self.queue,
             "auto_continue": self.auto_continue,
             "prefs": {

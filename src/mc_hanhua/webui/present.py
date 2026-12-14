@@ -737,6 +737,70 @@ def _format_currency_totals(costs_by_currency: dict[str, float]) -> str:
     return " + ".join(parts)
 
 
+def glossary_display(progress, prices):
+    """Price reported tokens once. These rows subdivide the existing auto_glossary ledger."""
+    from ..auto_glossary import GLOSSARY_STEPS
+    from ..cost import Rates
+
+    if not isinstance(progress, dict) or progress.get("state") not in ("running", "generated", "saved", "failed"):
+        return {}
+    if progress.get("state") == "saved":
+        return {"html": "<p>已复用完整术语表 · 本次术语请求 0 次，费用 0。</p>", "saved": True}
+    steps = progress.get("steps") or {}
+    current = progress.get("step")
+    fields = ("done", "total", "hits", "requests", "reported", "prompt_tokens", "completion_tokens")
+    if (not isinstance(current, str) or current not in GLOSSARY_STEPS or not isinstance(steps, dict)
+            or any(not isinstance(steps.get(key), dict)
+                   or any(type(steps[key].get(field)) is not int or steps[key][field] < 0 for field in fields)
+                   for key in GLOSSARY_STEPS)):
+        return {}
+    try:
+        rates = Rates.read(model_price_for(prices, progress.get("model", "")))
+    except ValueError:
+        rates = None
+
+    def fee(row):
+        if not row["requests"]:
+            return "0"
+        if not row["reported"]:
+            return "待回报" if progress["state"] == "running" else "用量缺失"
+        if not rates:
+            return "未设单价"
+        amount = rates.amount(row["prompt_tokens"], row["completion_tokens"])
+        partial = "（部分）" if row["reported"] < row["requests"] else ""
+        return f"{amount:.6f} {rates.currency}{partial}"
+
+    rows = []
+    totals = dict.fromkeys(("requests", "hits", "reported", "prompt_tokens", "completion_tokens"), 0)
+    for key, label in GLOSSARY_STEPS.items():
+        row = steps[key]
+        for field in totals:
+            totals[field] += row[field]
+        active = key == current and progress["state"] in {"running", "failed"}
+        marker = ' class="term-current"' if active else ""
+        batches = f"{row['done']}/{row['total']}" if row["total"] else "—"
+        tokens = f"{row['prompt_tokens']:,} / {row['completion_tokens']:,}" if row["reported"] else "—"
+        cost = _html.escape(fee(row)) if row["total"] else "—"
+        rows.append(f"<tr{marker}><th scope='row'>{label}</th><td>{batches}</td>"
+                    f"<td>{row['hits']}</td><td>{row['requests']}</td><td>{tokens}</td><td>{cost}</td></tr>")
+    total_text = f"命中 {totals['hits']} 次 · 新请求 {totals['requests']} 次 · 估费 {fee(totals)}"
+    html = ("<section class='term-cost'><strong>自动术语明细</strong>"
+            f"<p>{_html.escape(total_text)}</p><div><table><thead><tr>"
+            "<th>阶段</th><th>批次</th><th>命中</th><th>请求</th><th>输入 / 输出 Token</th><th>估费</th>"
+            "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>"
+            "<p>批次按原计划统计。命中只计成功响应，请求含拆分和重试。仅按已回报用量估算，已计入自动术语总额。</p></section>")
+    row = steps[current]
+    local = fee(row)
+    if rates and local.endswith(" " + rates.currency):
+        local = local.removesuffix(" " + rates.currency)
+    index = list(GLOSSARY_STEPS).index(current) + 1
+    return {"html": html, "title": f"术语 {index}/{len(GLOSSARY_STEPS)} · {GLOSSARY_STEPS[current]}",
+            "batch": f"{row['done']}/{row['total']} 批" if row["total"] else "无需请求",
+            "counts": f"累计命中 {totals['hits']} · 新请求 {totals['requests']}",
+            "fee": f"本阶段 {local} · 合计 {fee(totals)}",
+            "active": progress["state"] == "running"}
+
+
 def format_cost_breakdown_html(
     usage_breakdown: dict[str, Any] | None,
     stage_wall_ms: dict[str, int] | None,

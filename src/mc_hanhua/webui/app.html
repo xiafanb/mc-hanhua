@@ -91,6 +91,10 @@
             <span>扫描</span><span>术语</span><span>翻译</span><span>审计</span><span>打包</span>
           </div>
         </div>
+        <button type="button" id="termLive" hidden aria-label="查看术语批次、缓存与费用明细">
+          <span><b id="termCounts"></b><span>费用明细 ›</span></span>
+          <span id="termFee"></span>
+        </button>
         <p class="card-desc" id="desc">选择输入资源后即可开始</p>
         <div class="card-metrics" id="metrics" hidden><span id="metricsText" hidden></span></div>
         <div class="actions">
@@ -300,7 +304,7 @@
 <dialog id="summaryDialog">
   <div class="dlg-head">
     <h3>质量摘要</h3>
-    <p>本次任务的扫描、翻译与审计结果；发布被阻止时会列出阻断项。</p>
+    <p>运行中可查看术语进度和费用，完成后显示翻译与审计结果。</p>
   </div>
   <div class="dlg-body"><div class="dialog-list" id="summaryText"></div></div>
   <div class="dlg-foot"><button type="button" id="closeSummary">关闭</button></div>

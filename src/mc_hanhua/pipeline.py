@@ -2856,6 +2856,7 @@ def run_translation(
     event_sink: EventSink | None = None
     sink_token = None
     last_progress: ProgressEvent | None = None
+    auto_stats = {}
     bound_translator: object | None = None
     previous_ledger: object | None = None
     from .cost import SpendingLimit
@@ -2988,15 +2989,31 @@ def run_translation(
             glossary.font_overrides = overrides
             emit_event(stage="auto_glossary", extra={"source": "reviewed", "entries": len(entries)})
         elif auto_glossary:
-            from .auto_glossary import AUTO_GLOSSARY_FILENAME, build_auto_glossary
+            from .auto_glossary import AUTO_GLOSSARY_FILENAME, GLOSSARY_STEPS, build_auto_glossary
 
-            _emit(progress_callback, "scan", "正在生成本图术语表", 19, current_file=str(working_root))
+            _emit(progress_callback, "scan", "正在生成本图术语表", 19, progress,
+                  scanned=len(scan_result.text_units), scanned_total=len(scan_result.text_units), current_file=str(working_root))
+
+            def show_glossary(snapshot):
+                stage = snapshot["step"]
+                if snapshot["state"] == "saved":
+                    message = "术语表已完整复用，本次无需生成"
+                elif stage and snapshot["state"] == "running":
+                    row = snapshot["steps"][stage]
+                    batches = f"{row['done']}/{row['total']} 批" if row["total"] else "无需请求"
+                    message = (f"术语 · {GLOSSARY_STEPS[stage]} {batches}"
+                               f" · 缓存命中 {row['hits']} · 新请求 {row['requests']}")
+                else:
+                    return
+                _emit(progress_callback, "scan", message, 19, progress, scanned=len(scan_result.text_units),
+                      scanned_total=len(scan_result.text_units), glossary_progress=snapshot, **run_ledger.snapshot())
+
             ag_started = time.monotonic()
             try:
                 auto_entries, auto_stats = build_auto_glossary(
                     scan_result.text_units, glossary, translator,
                     memory_path.parent / "glossaries" / input_fingerprint / AUTO_GLOSSARY_FILENAME, input_fingerprint,
-                    max_requests=glossary_max_requests,
+                    max_requests=glossary_max_requests, on_progress=show_glossary if progress_callback else None,
                 )
             finally:
                 run_ledger.add_wall_ms("auto_glossary", int((time.monotonic() - ag_started) * 1000))
@@ -3009,6 +3026,16 @@ def run_translation(
                     "自动术语表尚未生成成功，已停止正文翻译；重试会复用成功的术语请求。"
                     f"阶段：{auto_stats.get('reason', 'unknown')}"
                 )
+                reason = auto_stats.get("reason")
+                stages = {"discovery_failed": "发现", "coverage_failed": "查漏", "definition_failed": "定译",
+                          "review_failed": "审查", "resolution_failed": "消歧", "alignment_failed": "概念对齐",
+                          "family_alignment_failed": "词族对齐"}
+                if reason in stages:
+                    labels = {"family_conflict": "子批次译名冲突", "response_format": "返回格式或校验无效", "truncated": "回复被截断", "request_failed": "请求失败"}
+                    errors = auto_stats.get("resolution_failures") or auto_stats.get("batch_failures", {})
+                    reasons = "、".join(f"{labels.get(k, k)} {v} 批" for k, v in errors.items())
+                    message = (f"自动术语{stages[reason]}暂停（{reason}）：{reasons or '一致性校验未通过'}。"
+                               "正文尚未开始，继续时会复用成功批次。")
                 raise TranslationPaused(str(message))
             if auto_entries:
                 overrides = glossary.font_overrides
@@ -3016,7 +3043,8 @@ def run_translation(
                 glossary.font_overrides = overrides
             _emit(progress_callback, "scan", f"本图术语表：{auto_stats.get('source')}，"
                   f"全局词形 {auto_stats.get('entries', 0)}，固定保留原文 {auto_stats.get('preserved', 0)}", 19,
-                  progress, scanned=len(scan_result.text_units), **_ledger_snapshot(translator))
+                  progress, scanned=len(scan_result.text_units), glossary_progress=auto_stats.get("glossary_progress", {}),
+                  **_ledger_snapshot(translator))
         body_started = time.monotonic()
         try:
             translated, reused, skipped = translate_units(
@@ -3243,6 +3271,7 @@ def run_translation(
             progress=progress,
         )
         report.used_auto_glossary = used_auto_glossary
+        report.glossary_progress = auto_stats.get("glossary_progress", {})
         if spending:
             report.spending_summary = spending.summary()
         report.passage_revisions = passage_statuses
@@ -3331,6 +3360,9 @@ def run_translation(
             )
             attach_diagnostic_path(exc, log_path)
         stats = _progress_stats(last_progress)
+        stats.update(run_ledger.snapshot())
+        if auto_stats.get("glossary_progress"):
+            stats["glossary_progress"] = auto_stats["glossary_progress"]
         _emit(
             progress_callback,
             "paused",

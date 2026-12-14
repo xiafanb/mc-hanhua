@@ -97,7 +97,27 @@ def scan_forecast(units, mt):
     return low_in, high_in, low_out, high_out
 
 
-def forecast_text(tokens, price):
+def glossary_forecast(units):
+    """Cold scenarios, not reservations. Model-selected term density is unknown at scan time."""
+    from .auto_glossary import _batches, _discovery_records, _short_records, collect_evidence
+
+    rows = _discovery_records(collect_evidence(units))
+    if not rows:
+        return None
+    calls = size = 0
+    for part in (rows, _short_records(rows)):
+        for batch in _batches(part):
+            calls += 1
+            size += len(json.dumps(batch, ensure_ascii=False).encode("utf8"))
+    # Discovery and coverage, then sparse/dense candidates through definition,
+    # review, repair and alignment. Long records may contain several distinct names.
+    volume = sum(1 + len(row["text"]) // 180 for row in rows)
+    sparse, dense = max(1, volume // 10), max(1, (volume + 1) // 2)
+    return (size // 4 + calls * 400 + sparse * 250, size // 2 + calls * 900 + dense * 900,
+            sparse * 90, dense * 240)
+
+
+def forecast_text(tokens, price, *, glossary=False):
     if tokens is None:
         return "请重新扫描以更新估算。"
     a, b, c, d = tokens
@@ -108,5 +128,8 @@ def forecast_text(tokens, price):
         cost = f"{rates.amount(a, c):.6f}–{rates.amount(b, d):.6f} {rates.currency}"
     except ValueError:
         cost = "请补全模型单价"
+    if glossary:
+        return (f"自动术语冷缓存粗估 {cost} · 输入 {a:,}–{b:,}，输出 {c:,}–{d:,} Token。"
+                "按术语稀疏至密集估算，未扣缓存，未计重试。")
     return (f"正文冷缓存粗估 {cost} · 输入 {a:,}–{b:,}，输出 {c:,}–{d:,} Token。"
-            "仅计已扫描文本，低值按草稿，高值含常规审校。未计自动术语、额外整句、重试和缓存减免。")
+            "仅计已扫描文本，低值按草稿，高值含常规审校。不含术语、额外整句、重试和缓存减免。")

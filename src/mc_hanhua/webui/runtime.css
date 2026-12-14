@@ -196,3 +196,24 @@ button.danger-outline:hover:not(:disabled) {
   .panel.left .card-metrics .m span,
   .panel.left .card-metrics .m b { font-size: 11px; }
 }
+
+/* Automatic glossary batches use their own denominator, independent of the task bar. */
+#termLive:not([hidden]) {
+  display: grid; gap: 3px; width: 100%; height: auto; padding: 7px 10px;
+  text-align: left; background: var(--fill); border: 1px solid var(--line);
+  color: var(--ink-2); font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums;
+}
+#termLive:hover { border-color: var(--brand); }
+#termLive > span:first-child { display: flex; justify-content: space-between; color: var(--brand-ink); }
+#termFee { white-space: normal; overflow-wrap: anywhere; }
+#summaryDialog { width: 740px; }
+.term-cost { font-size: 13px; color: var(--ink); }
+.term-cost > div { overflow-x: auto; margin: 8px 0; }
+.term-cost table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.term-cost th, .term-cost td { text-align: right; padding: 7px 8px; white-space: nowrap; border-bottom: 1px solid var(--line-soft); }
+.term-cost th:first-child { text-align: left; }
+.term-cost thead { background: var(--fill); color: var(--ink-2); }
+.term-current { background: var(--brand-soft); color: var(--brand-ink); font-weight: 600; }
+@media (max-height: 680px) {
+  #termLive:not([hidden]) { padding: 3px 7px; gap: 0; }
+}

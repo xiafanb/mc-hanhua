@@ -307,7 +307,14 @@ function applySnapshot(data) {
   $("inputDetail").textContent = data.input_name ? "资源已选择 · 原始文件保持不变" : "支持 zip / jar / mrpack，以及地图或整合包目录";
   $("inputDetail").title = data.input_detail || $("inputDetail").textContent;
   $("out").value = data.output_path || "";
-  $("status").textContent = data.status_title || "等待开始";
+  const terms = data.glossary || {};
+  const live = Boolean(data.busy && terms.active && data.stage_index === 1);
+  $("termLive").hidden = !live;
+  $("termCounts").textContent = terms.counts || "";
+  $("termFee").textContent = terms.fee || "";
+  $("termLive").title = [terms.counts, terms.fee].filter(Boolean).join("\n");
+  $("status").textContent = live ? terms.title + " · " + terms.batch : (data.status_title || "等待开始");
+  if ($("summaryDialog").open) renderSummary();
   const connection = data.connection || {};
   const showKeyTip = !data.busy && data.connection && data.connection.has_api_key === false
     && (data.state === "idle" || data.state === "ready");
@@ -317,7 +324,7 @@ function applySnapshot(data) {
     $("desc").textContent = data.busy ? "" : (data.status_desc || "");
   }
   $("desc").title = data.status_desc || "";
-  $("taskState").textContent = data.status_title || "等待开始";
+  $("taskState").textContent = live ? terms.title : (data.status_title || "等待开始");
   $("taskState").title = data.stage_text || data.status_desc || "";
   $("connectionState").textContent = connection.has_api_key
     ? "API 已配置 · " + (connection.model || "未指定模型")
@@ -654,7 +661,7 @@ document.addEventListener("click", (event) => {
   if (event.target.id === "closePrefs") { $("prefsDialog").close(); $("openPrefs").focus(); return; }
   if (event.target.id === "openHistory") { renderHistory(); $("historyDialog").showModal(); return; }
   if (event.target.id === "closeHistory") { $("historyDialog").close(); $("openHistory").focus(); return; }
-  if (event.target.id === "openSummary") {
+  if (event.target.id === "openSummary" || event.target.closest("#termLive")) {
     renderSummary(); $("summaryDialog").showModal(); return;
   }
   if (event.target.id === "closeSummary") { $("summaryDialog").close(); $("openSummary").focus(); return; }

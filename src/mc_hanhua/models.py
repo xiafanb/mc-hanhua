@@ -259,6 +259,7 @@ class TranslationReport:
     usage_run_id: str = ""
     usage_seq: int = 0
     usage_breakdown: dict[str, dict[str, dict[str, int]]] = field(default_factory=dict)
+    glossary_progress: dict = field(default_factory=dict)
     stage_wall_ms: dict[str, int] = field(default_factory=dict)
     rate_limit_cooldowns: int = 0
     checkpointed_groups: int = 0
@@ -348,6 +349,7 @@ class ProgressEvent:
     usage_run_id: str = ""
     usage_seq: int = 0
     usage_breakdown: dict[str, dict[str, dict[str, int]]] = field(default_factory=dict)
+    glossary_progress: dict = field(default_factory=dict)
     stage_wall_ms: dict[str, int] = field(default_factory=dict)
     rate_limit_cooldowns: int = 0
     checkpointed_groups: int = 0
