@@ -490,6 +490,10 @@ def classify_unit(unit: TextUnit) -> tuple[str, str]:
         if encoded is not None:
             return classify_encoded_component(encoded[0], encoded[1], format_name=unit.format, file_path=unit.file_path)
         return classify_json_pointer(unit.locator, format_name=unit.format)
+    if unit.format == "patchouli-json":
+        return POLICY_TRANSLATABLE, "audited Patchouli manual display field"
+    if unit.format == "ftbquests-snbt":
+        return POLICY_TRANSLATABLE, "audited FTB Quests display field"
     return POLICY_UNKNOWN, f"unknown format {unit.format}"
 
 

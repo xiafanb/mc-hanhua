@@ -26,7 +26,7 @@ from mc_hanhua.models import (
 )
 from mc_hanhua.quality import validate_contextual_target
 from mc_hanhua.retry import MODES
-from mc_hanhua.task_records import atomic_write_json, input_fingerprint, load_manifest
+from mc_hanhua.task_records import atomic_write_json, input_fingerprint_for_kind, load_manifest
 from mc_hanhua.utils import UNREADABLE_TEXT_ERRORS
 from mc_hanhua.webui.present import (
     REPORT_RECORD_KIND,
@@ -173,6 +173,7 @@ class TaskController:
         self.last_report: TranslationReport | None = None
         self.resume_pending = False
         self.stop_requested = False
+        self.task_kind = ""
         self.percent = 0
         self.status_title = "等待开始"
         self.status_desc = "选择输入资源后即可开始"
@@ -385,8 +386,23 @@ class TaskController:
             return self._reject("任务进行中，不能更换输入。")
         if not path.exists():
             return self._reject("输入路径不存在。")
+        from mc_hanhua.modpack import (
+            TASK_KIND_MODPACK_RESOURCEPACK,
+            detect_modpack_input,
+            suggested_resourcepack_output,
+        )
+
+        detection = detect_modpack_input(path)
+        if detection.kind == "manifest_only_archive":
+            return self._reject(detection.message)
+
         self.input_path = path
-        self.output_path = unique_output_path(archive_output(path))
+        if detection.is_modpack_resourcepack:
+            self.task_kind = TASK_KIND_MODPACK_RESOURCEPACK
+            self.output_path = unique_output_path(suggested_resourcepack_output(path))
+        else:
+            self.task_kind = ""
+            self.output_path = unique_output_path(archive_output(path))
         self.records = []
         self.manual_targets = {}
         self.last_report = None
@@ -396,14 +412,21 @@ class TaskController:
         self._reset_runtime_tracking()
         self.state = "ready"
         self.status_title = "等待开始"
-        kind = "文件夹" if path.is_dir() else ("压缩包" if path.suffix.lower() in ARCHIVE_SUFFIXES else "文件")
-        self.status_desc = f"{kind}已选择，可扫描或开始汉化。"
+        if detection.is_modpack_resourcepack:
+            self.status_desc = detection.message
+        else:
+            kind = "文件夹" if path.is_dir() else ("压缩包" if path.suffix.lower() in ARCHIVE_SUFFIXES else "文件")
+            self.status_desc = f"{kind}已选择，可扫描或开始汉化。"
         self._log(f"输入：{path}")
+        if detection.is_modpack_resourcepack:
+            self._log(detection.message, kind="stage")
         return self.snapshot(ok=True)
 
     def set_output(self, path: Path) -> dict[str, Any]:
         if self.busy:
             return self._reject("任务进行中，不能更改输出。")
+        if self.task_kind == "modpack_resourcepack" and path.suffix.lower() != ".zip":
+            return self._reject("整合包资源包模式输出路径必须以 .zip 结尾。")
         if self.input_path and path.resolve() == self.input_path.resolve():
             return self._reject("输出路径不能与输入路径相同。")
         if self.input_path is not None:
@@ -1085,7 +1108,11 @@ class TaskController:
         eligible = [u for u, r in zip(result.text_units, self.records, strict=False)
                     if r["will_send_ai"] and not r["target"] and not u.metadata.get("content_preservation")]
         self.forecast = scan_forecast(eligible, self.provider() == "qwen-mt")
-        self.glossary_forecast = glossary_forecast(result.text_units) if self.provider() == "chat" else None
+        self.glossary_forecast = (
+            None
+            if self.task_kind == "modpack_resourcepack"
+            else (glossary_forecast(result.text_units) if self.provider() == "chat" else None)
+        )
         self.state = "scanned"
         self.percent = 18
         self.stage_index = 0
@@ -1565,6 +1592,8 @@ class TaskController:
             )
         if self.manual_targets:
             options["manual_targets"] = dict(self.manual_targets)
+        if self.task_kind:
+            options["task_kind"] = self.task_kind
         return options
 
     def snapshot(self, *, ok: bool = True, compact: bool = False, **extra: Any) -> dict[str, Any]:
@@ -1718,7 +1747,7 @@ class TaskController:
             except (OSError, ValueError):
                 return False, "任务记录不可读"
             try:
-                if manifest.input_fingerprint != input_fingerprint(input_path):
+                if manifest.input_fingerprint != input_fingerprint_for_kind(input_path, manifest.task_kind):
                     return False, "输入已变化，不能继续旧任务"
             except OSError:
                 return False, "无法读取输入指纹"

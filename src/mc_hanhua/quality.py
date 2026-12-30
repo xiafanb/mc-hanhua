@@ -26,7 +26,14 @@ from .text_components import (
     control_row_pad,
     split_encoded_component_locator,
 )
-from .utils import PLACEHOLDER_RE, normalize_layout_newlines, peel_text_edges, placeholder_tokens_match, stable_id
+from .utils import (
+    PLACEHOLDER_RE,
+    normalize_layout_newlines,
+    peel_text_edges,
+    placeholder_tokens_match,
+    restore_line_padding,
+    stable_id,
+)
 
 #: Rule generation for every stored candidate.  Raised whenever the gate's
 #: acceptance changes, so rows written under an older grammar become unreachable
@@ -306,15 +313,24 @@ def _spatial_sign_owners(units: list[TextUnit]) -> _SpatialSignOwners:
         by_position: dict[tuple[int, int, int], list[str]] = defaultdict(list)
         for owner in owners:
             by_position[positions[(file_path, owner)]].append(owner)
-        outgoing: dict[str, list[str]] = defaultdict(list)
-        incoming: dict[str, list[str]] = defaultdict(list)
+        edges: list[tuple[str, str, str, int]] = []
         for source_owner in owners:
             x, y, z = positions[(file_path, source_owner)]
             for dx, dz in _SIGN_NEIGHBOR_OFFSETS:
+                if (abs(dx) == 2 or abs(dz) == 2) and by_position.get((x + dx // 2, y, z + dz // 2)):
+                    continue
+                axis = "x" if dx != 0 else "z"
+                direction = 1 if (dx + dz) > 0 else -1
                 for target_owner in by_position.get((x + dx, y, z + dz), ()):
                     if target_owner != source_owner and _sign_continues(reading[source_owner], reading[target_owner]):
-                        outgoing[source_owner].append(target_owner)
-                        incoming[target_owner].append(source_owner)
+                        edges.append((source_owner, target_owner, axis, direction))
+
+        edges = _resolve_axis_sign_direction(edges, positions, file_path)
+        outgoing: dict[str, list[str]] = defaultdict(list)
+        incoming: dict[str, list[str]] = defaultdict(list)
+        for source_owner, target_owner, _axis, _direction in edges:
+            outgoing[source_owner].append(target_owner)
+            incoming[target_owner].append(source_owner)
 
         next_owner = {
             source_owner: targets[0]
@@ -333,6 +349,73 @@ def _spatial_sign_owners(units: list[TextUnit]) -> _SpatialSignOwners:
                 for unit in sign_units[sign_owner]:
                     result.add(unit, cluster_owner, sign_index)
     return result
+
+
+def _resolve_axis_sign_direction(
+    edges: list[tuple[str, str, str, int]],
+    positions: dict[tuple[str, str], tuple[int, int, int]],
+    file_path: str,
+) -> list[tuple[str, str, str, int]]:
+    """Disambiguate opposing edges within one connected component on a row/column."""
+
+    by_line: dict[tuple[str, int, int], list[tuple[str, str, str, int]]] = defaultdict(list)
+    for edge in edges:
+        src, _dst, axis, _direction = edge
+        x, y, z = positions[(file_path, src)]
+        line_key = (axis, y, z if axis == "x" else x)
+        by_line[line_key].append(edge)
+
+    def _unique_edge_count(subset: list[tuple[str, str, str, int]]) -> int:
+        out_deg: dict[str, int] = defaultdict(int)
+        in_deg: dict[str, int] = defaultdict(int)
+        for src, dst, _axis, _direction in subset:
+            out_deg[src] += 1
+            in_deg[dst] += 1
+        return sum(1 for src, dst, _axis, _direction in subset if out_deg[src] == 1 and in_deg[dst] == 1)
+
+    resolved: list[tuple[str, str, str, int]] = []
+    for (_axis, _y, _fixed), line_edges in by_line.items():
+        if len({direction for _, _, _, direction in line_edges}) <= 1:
+            resolved.extend(line_edges)
+            continue
+        # Partition strictly by undirected connected components of candidate edges
+        # so disconnected sign groups on the same axis never vote on each other.
+        adj: dict[str, set[str]] = defaultdict(set)
+        for src, dst, _a, _d in line_edges:
+            adj[src].add(dst)
+            adj[dst].add(src)
+        visited: set[str] = set()
+        components: list[set[str]] = []
+        for node in sorted(adj):
+            if node in visited:
+                continue
+            comp: set[str] = set()
+            stack = [node]
+            while stack:
+                cur = stack.pop()
+                if cur in comp:
+                    continue
+                comp.add(cur)
+                visited.add(cur)
+                stack.extend(adj[cur] - comp)
+            components.append(comp)
+        for comp in components:
+            comp_edges = [e for e in line_edges if e[0] in comp and e[1] in comp]
+            pos_edges = [e for e in comp_edges if e[3] == 1]
+            neg_edges = [e for e in comp_edges if e[3] == -1]
+            if not pos_edges or not neg_edges:
+                resolved.extend(comp_edges)
+                continue
+            pos_score = _unique_edge_count(pos_edges)
+            neg_score = _unique_edge_count(neg_edges)
+            if pos_score > neg_score:
+                resolved.extend(pos_edges)
+            elif neg_score > pos_score:
+                resolved.extend(neg_edges)
+            else:
+                # Tie: keep both directions so the caller's unique in/out check refuses ambiguously.
+                resolved.extend(comp_edges)
+    return resolved
 
 
 def _sign_side(owner: object) -> str:
@@ -1765,6 +1848,8 @@ def validate_reuse(
     *,
     source_text: str | None = None,
     allow_layout_slot: bool = True,
+    check_map_terms: bool = True,
+    exempt_map_terms: frozenset[str] = frozenset(),
 ) -> ReuseResult:
     """Single gate for every stored, shared or model candidate.
 
@@ -1804,14 +1889,23 @@ def validate_reuse(
         # same rejection as before the repair existed.
         return ReuseResult(None, "newline_structure")
     text = repaired
+    if source_text is None and semantic_owner(unit)[1] == "lore" and not unit.metadata.get("component_interactive"):
+        text = restore_line_padding(source, text, allow_single_line=True)
     reason = validate_contextual_target(source, text, strict_newlines=rule.strict)
     if reason is None and source_text is None:
         reason = display_content_reason(unit, text)
-    if reason is None and source_text is None:
+    if reason is None and source_text is None and check_map_terms:
         # All origins, including memory and manual edits, obey the same map terms.
+        # Terms already verified at the enclosing movable-run transaction level
+        # may be listed in ``exempt_map_terms`` while slot-fixed terms stay enforced.
         compact = re.sub(r"\s+", "", text)
-        if any(re.sub(r"\s+", "", term) not in compact for term in unit.metadata.get("required_map_terms", [])):
-            reason = "map_term_conflict"
+        for term in unit.metadata.get("required_map_terms", []):
+            term_compact = re.sub(r"\s+", "", term)
+            if term_compact in exempt_map_terms:
+                continue
+            if term_compact not in compact:
+                reason = "map_term_conflict"
+                break
     if reason is None and not text.strip() and source.strip():
         # A sign or TextDisplay slot may legitimately be emptied; anything else
         # losing its text is a rejection, not a translation -- unless this exact

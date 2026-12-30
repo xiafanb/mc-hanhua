@@ -39,6 +39,18 @@ def translate_archive_to_file(*args, **kwargs):
     return _translate_archive_to_file(*args, **kwargs)
 
 
+def run_modpack_resourcepack(*args, **kwargs):
+    from .modpack import run_modpack_resourcepack as _run_modpack_resourcepack
+
+    return _run_modpack_resourcepack(*args, **kwargs)
+
+
+def scan_modpack_languages(*args, **kwargs):
+    from .modpack import scan_modpack_languages as _scan_modpack_languages
+
+    return _scan_modpack_languages(*args, **kwargs)
+
+
 class TranslationWorker(QThread):
     progress = Signal(object)
     completed = Signal(object)
@@ -76,38 +88,70 @@ class TranslationWorker(QThread):
 
     def run(self) -> None:
         try:
+            task_kind = str(self.options.pop("task_kind", "") or "")
             if self.input_path.exists():
                 from datetime import UTC, datetime
 
-                from .task_records import TaskManifest, input_fingerprint, load_manifest, save_manifest
+                from .task_records import (
+                    TaskManifest,
+                    input_fingerprint_for_kind,
+                    load_manifest,
+                    save_manifest,
+                )
                 if self.input_path.is_dir():
                     # A04: refuse before any workspace directory is created.
                     from .pipeline import reject_output_inside_input
 
                     reject_output_inside_input(self.input_path, self.output_path)
-                fingerprint = input_fingerprint(self.input_path)
-                expected = self.options.pop("expected_fingerprint", None)
-                if expected is not None and expected != fingerprint:
-                    raise ValueError("输入已变化，修订不能应用于不同资源。")
                 self.manifest_path = self.output_path.parent / ".mc-hanhua" / (self.output_path.name + ".task.json")
                 if self.manifest_path.exists() and not self.resume:
                     previous = load_manifest(self.manifest_path)
                     self.resume = previous.state == "paused"
                 if self.resume:
                     old = load_manifest(self.manifest_path)
+                    if not task_kind and old.task_kind:
+                        task_kind = old.task_kind
+                    elif task_kind and old.task_kind and task_kind != old.task_kind:
+                        raise ValueError("任务模式与已暂停记录不一致，请更换输出路径或重新选择输入。")
                     if self.options.get("retry") and self.options["retry"] != old.retry:
                         raise ValueError("已有暂停任务，请先恢复该任务或更换输出路径。")
                     if old.retry:
                         self.options["retry"] = old.retry
+                    fingerprint = input_fingerprint_for_kind(self.input_path, task_kind)
                     if old.input_fingerprint != fingerprint or old.input_path != str(self.input_path.resolve()):
                         raise ValueError("输入已变化，不能继续旧任务；请重新选择输入开始新任务。")
+                else:
+                    fingerprint = input_fingerprint_for_kind(self.input_path, task_kind)
+                if task_kind == "modpack_resourcepack" and self.output_path.suffix.lower() != ".zip":
+                    raise ValueError("整合包汉化资源包输出路径必须以 .zip 结尾。")
+                expected = self.options.pop("expected_fingerprint", None)
+                if expected is not None and expected != fingerprint:
+                    raise ValueError("输入已变化，修订不能应用于不同资源。")
                 now = datetime.now(UTC).isoformat()
-                self.manifest = TaskManifest(self.output_path.name, str(self.input_path.resolve()), fingerprint,
-                                             str(self.output_path.resolve()), "running", now, now,
-                                             retry=self.options.get("retry", {}))
+                self.manifest = TaskManifest(
+                    self.output_path.name,
+                    str(self.input_path.resolve()),
+                    fingerprint,
+                    str(self.output_path.resolve()),
+                    "running",
+                    now,
+                    now,
+                    retry=self.options.get("retry", {}),
+                    task_kind=task_kind,
+                )
                 save_manifest(self.manifest_path, self.manifest)
             callback = self.progress.emit
-            if self.input_path.is_file() and self.output_path.suffix.lower() in ARCHIVE_SUFFIXES:
+            if task_kind == "modpack_resourcepack":
+                report = run_modpack_resourcepack(
+                    self.input_path,
+                    self.output_path,
+                    translator=self.translator,
+                    max_ai=self.max_ai,
+                    progress_callback=callback,
+                    cancel_event=self._cancel_event,
+                    **self.options,
+                )
+            elif self.input_path.is_file() and self.output_path.suffix.lower() in ARCHIVE_SUFFIXES:
                 report = translate_archive_to_file(
                     self.input_path,
                     self.output_path,
@@ -285,9 +329,10 @@ class ScanPreviewWorker(QThread):
     completed = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, input_path: Path) -> None:
+    def __init__(self, input_path: Path, *, task_kind: str = "") -> None:
         super().__init__()
         self.input_path = input_path
+        self.task_kind = task_kind
         self._cancel_event = Event()
 
     def request_stop(self) -> None:
@@ -300,6 +345,16 @@ class ScanPreviewWorker(QThread):
 
         token = _preview_details.set(True)
         try:
+            if self.task_kind == "modpack_resourcepack":
+                result, _inventory = scan_modpack_languages(self.input_path, cancel_event=self._cancel_event)
+                self.completed.emit(result)
+                return
+            from .modpack import detect_modpack_input
+
+            detection = detect_modpack_input(self.input_path)
+            if detection.kind == "manifest_only_archive":
+                self.failed.emit(detection.message)
+                return
             with tempfile.TemporaryDirectory(prefix="mc-hanhua-scan-") as tmp:
                 working = self.input_path if self.input_path.is_dir() else copy_input(self.input_path, Path(tmp) / "input", cancel_event=self._cancel_event)
                 result = scan(working, cancel_event=self._cancel_event)

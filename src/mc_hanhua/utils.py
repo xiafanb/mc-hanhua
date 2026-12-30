@@ -327,13 +327,23 @@ def normalize_layout_newlines(source: str, target: str) -> str:
     return target.replace("\\r\\n", "\n").replace("\\n", "\n")
 
 
-def restore_line_padding(source: str, target: str) -> str:
+def restore_line_padding(source: str, target: str, *, allow_single_line: bool = False) -> str:
     """Give back alignment padding (>=2 leading spaces) a translated line lost.
 
     Only applies when both texts have the same number of lines; lines that
     already carry at least the source's padding are left untouched.
+    Single-line restoration is opt-in so ordinary inline spans and commands
+    keep their whitespace untouched unless the caller proves a display line.
     """
 
+    if "\n" not in source and "\n" not in target:
+        if not allow_single_line:
+            return target
+        pad = len(source) - len(source.lstrip(" "))
+        if pad < 2 or not source.strip() or not target.strip():
+            return target
+        have = len(target) - len(target.lstrip(" "))
+        return (" " * pad + target.lstrip(" ")) if have < pad else target
     if "\n" not in source or "\n" not in target:
         return target
     source_lines = source.split("\n")

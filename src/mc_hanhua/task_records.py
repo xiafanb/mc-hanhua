@@ -91,6 +91,21 @@ def input_fingerprint(path: Path) -> str:
     return directory_fingerprint(path)
 
 
+def input_fingerprint_for_kind(path: Path, task_kind: str = "") -> str:
+    """Return content fingerprint scoped to the task kind.
+
+    Modpack resource-pack tasks hash only language-bearing mod/pack inputs so
+    unrelated runtime files (logs, saves, options) never invalidate resume or
+    retry state.
+    """
+
+    if task_kind == "modpack_resourcepack":
+        from .modpack import modpack_input_fingerprint
+
+        return modpack_input_fingerprint(path)
+    return input_fingerprint(path)
+
+
 def task_input_fingerprint(path: Path) -> str:
     """``input_fingerprint`` memoised per (path, size, mtime).
 
@@ -227,6 +242,7 @@ class TaskManifest:
     event_log_path: str = ""
     last_error: str = ""
     retry: dict[str, str] = field(default_factory=dict)
+    task_kind: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

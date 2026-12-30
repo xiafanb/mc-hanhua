@@ -120,6 +120,145 @@ def blocks(group: TranslationGroup) -> list[list[int]]:
     return result
 
 
+def movable_term_runs(group: TranslationGroup) -> list[list[int]]:
+    """Same-style, non-interactive static runs where lexical map terms may reorder.
+
+    Never crosses block, color/style, interactive, element-color, or dynamic
+    boundaries. Only multi-slot runs (len >= 2) inside sign/text-display/lore
+    qualify; book pages and single slots stay strictly slot-bound.
+    """
+    if group.container_type not in {"sign", "text-display", "lore"}:
+        return []
+    runs: list[list[int]] = []
+    for block in blocks(group):
+        if len(block) < 2:
+            continue
+        current: list[int] = []
+        current_style: str | None = None
+        for index in block:
+            unit = group.units[index - 1]
+            context = str(unit.metadata.get("display_reading_context") or "")
+            blocked = (
+                bool(unit.metadata.get("component_interactive"))
+                or bool(unit.metadata.get("lore_element_color"))
+                or "[动态显示内容]" in context
+            )
+            if blocked:
+                if len(current) >= 2:
+                    runs.append(current)
+                current = []
+                current_style = None
+                continue
+            style = str(unit.metadata.get("component_style") or "")
+            if current and style != current_style:
+                if len(current) >= 2:
+                    runs.append(current)
+                current = [index]
+                current_style = style
+            else:
+                current.append(index)
+                current_style = style
+        if len(current) >= 2:
+            runs.append(current)
+    return runs
+
+
+def run_required_map_terms(run_units: list[TextUnit], glossary: Glossary) -> Counter[str]:
+    """Exact multiset of expected targets across a movable run when movable auto terms exist.
+
+    Uses ``Glossary.run_term_breakdown`` (same icon-first masking order as
+    ``mask_terms_classified``) so model masking and transaction validation agree
+    on icon boundaries. When a fixed glossary term shares the same target text
+    as a movable auto term inside the same run (e.g. manual ``home->房屋`` +
+    auto ``house->房屋``), its occupancy is included in the expected run total
+    so valid runs are not rejected and dropped auto terms cannot hide behind
+    fixed terms.
+    """
+    movable_counts: Counter[str] = Counter()
+    fixed_counts: Counter[str] = Counter()
+    for unit in run_units:
+        effective = glossary.for_unit(unit)
+        fixed_map, movable_map = effective.run_term_breakdown(unit.source_text)
+        for target in movable_map.values():
+            compact = re.sub(r"\s+", "", target)
+            if compact:
+                movable_counts[compact] += 1
+        for target in fixed_map.values():
+            compact = re.sub(r"\s+", "", target)
+            if compact:
+                fixed_counts[compact] += 1
+    if not movable_counts:
+        return Counter()
+    expected = Counter(movable_counts)
+    for term in list(expected):
+        if fixed_counts[term]:
+            expected[term] += fixed_counts[term]
+    return expected
+
+
+def slot_exempt_movable_terms(unit: TextUnit, run_expected: Counter[str], glossary: Glossary) -> frozenset[str]:
+    """Terms a slot may defer to the enclosing movable-run transaction check.
+
+    Excludes any term that this slot ALSO requires as a fixed glossary entry so
+    slot-fixed terms never lose their per-slot enforcement.
+    """
+    if not run_expected:
+        return frozenset()
+    effective = glossary.for_unit(unit)
+    fixed_map, _movable_map = effective.run_term_breakdown(unit.source_text)
+    fixed_compact = {re.sub(r"\s+", "", t) for t in fixed_map.values() if re.sub(r"\s+", "", t)}
+    return frozenset(term for term in run_expected if term not in fixed_compact)
+
+
+def run_map_terms_match(combined_target: str, expected: Counter[str]) -> bool:
+    """True when combined_target contains each required term the exact expected count.
+
+    Consumes longer terms first so nested terms (e.g. '万能钥匙' and '钥匙')
+    are counted without double-counting, while catching both 0-occurrence drops
+    and >=2-occurrence cross-mixed duplicates.
+    """
+    if not expected:
+        return True
+    remaining = re.sub(r"\s+", "", combined_target)
+    for term, count in sorted(expected.items(), key=lambda item: (-len(item[0]), item[0])):
+        found = remaining.count(term)
+        if found != count:
+            return False
+        remaining = remaining.replace(term, "\x00")
+    return True
+
+
+def validate_movable_term_run(
+    run_units: list[TextUnit],
+    candidates_by_id: dict[str, str],
+    glossary: Glossary,
+    *,
+    allow_layout_slot: bool = True,
+    member_validator=None,
+) -> tuple[dict[str, str] | None, str | None]:
+    """Transactionally validate a movable-term run: per-slot grammar + run-level terms."""
+    from .quality import validate_reuse
+
+    expected = run_required_map_terms(run_units, glossary)
+    normalized: dict[str, str] = {}
+    for unit in run_units:
+        candidate = candidates_by_id.get(unit.id)
+        if candidate is None:
+            return None, "missing_run_member"
+        exempt = slot_exempt_movable_terms(unit, expected, glossary)
+        if member_validator is not None:
+            value, reason = member_validator(unit, candidate, exempt)
+        else:
+            result = validate_reuse(unit, candidate, allow_layout_slot=allow_layout_slot, exempt_map_terms=exempt)
+            value, reason = result.normalized, result.reason
+        if value is None or reason is not None:
+            return None, reason or "validation_failed"
+        normalized[unit.id] = value
+    if expected and not run_map_terms_match("".join(normalized[u.id] for u in run_units), expected):
+        return None, "map_term_conflict"
+    return normalized, None
+
+
 def style_runs(group: TranslationGroup) -> list[list[int]]:
     """Consecutive, equally styled, noninteractive lore slots within each block."""
     if group.container_type != "lore" or any(
@@ -301,10 +440,13 @@ def parse(
             count = len(book_paragraphs(unit.source_text)) if group.container_type == "book" else 0
             if count > 1:
                 if isinstance(segment, list):
-                    if (len(segment) != count
+                    if len(segment) == 1 and isinstance(segment[0], str) and len(book_paragraphs(segment[0])) == count:
+                        segments[key] = segment[0]
+                    elif (len(segment) != count
                             or any(not isinstance(part, str) or len(book_paragraphs(part)) != 1 for part in segment)):
                         return None
-                    segments[key] = "\n\n".join(part.strip() for part in segment)
+                    else:
+                        segments[key] = "\n\n".join(part.strip() for part in segment)
                 elif isinstance(segment, str):
                     if len(book_paragraphs(segment)) != count:
                         return None

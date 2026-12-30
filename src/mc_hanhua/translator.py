@@ -8,6 +8,7 @@ import time
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from threading import Event, Lock
@@ -19,6 +20,7 @@ from .glossary import Glossary
 from .models import TextUnit, TranslationGroup
 from .official_terms import OfficialTermIndex
 from .quality import (
+    FORMAT_CODE_RE,
     INTENTIONAL_KEEP,
     display_content_reason,
     keepable_short_label,
@@ -27,6 +29,7 @@ from .quality import (
     passage_runs,
     repair_layout_candidate,
     restore_prose_line_shape,
+    semantic_owner,
     validate_contextual_target,
 )
 from .utils import (
@@ -877,7 +880,8 @@ class OpenAICompatibleTransport(TranslatorProvider):
             return None, "newline_structure"
         if not target:
             return None, "placeholder_mismatch"
-        target = restore_line_padding(unit.source_text, target)
+        allow_single_line = semantic_owner(unit)[1] == "lore" and not unit.metadata.get("component_interactive")
+        target = restore_line_padding(unit.source_text, target, allow_single_line=allow_single_line)
         # Token layer, masked view: the reply must keep the tokens the model was
         # given.  The line shape is not compared here — it is compared against
         # the span itself below, and both views carry the same breaks.
@@ -1678,13 +1682,27 @@ class OpenAICompatibleTranslator(OpenAICompatibleTransport):
             unit.metadata["sentence_protocol"] = "rule_resolved"
         return targets
 
-    def _masked_group_sources(self, group: TranslationGroup, glossary: Glossary) -> dict[str, tuple[str, dict[str, str]]]:
+    def _masked_group_plan(
+        self, group: TranslationGroup, glossary: Glossary
+    ) -> tuple[
+        dict[str, tuple[str, dict[str, str]]],
+        dict[str, tuple[str, dict[str, str], dict[str, str]]],
+    ]:
+        """Build full masked view plus per-slot separation of fixed vs lexical masks.
+
+        Returns ``(masked_sources, slot_details)`` where:
+        - ``masked_sources[uid] = (masked, full_mapping)`` preserves existing shape.
+        - ``slot_details[uid] = (fixed_only_source, fixed_map, lexical_map)`` keeps
+          icons/names/{figureN}/{elementAnchor} bound to the slot while isolating
+          pure lexical glossary tokens that may reorder within a same-style run.
+        """
         from .content_safety import lore_element_labels
         from .sentence_protocol import STATIC_CONTAINERS, mask_book_figure
 
         original_tokens = {match.group(0) for unit in group.units for match in PLACEHOLDER_RE.finditer(unit.source_text)}
         offset = 0
-        sources = {}
+        sources: dict[str, tuple[str, dict[str, str]]] = {}
+        details: dict[str, tuple[str, dict[str, str], dict[str, str]]] = {}
         for unit in group.units:
             source, fixed = mask_book_figure(unit.source_text) if group.container_type == "book" else (unit.source_text, {})
             scoped = glossary.for_unit(unit)
@@ -1692,10 +1710,12 @@ class OpenAICompatibleTranslator(OpenAICompatibleTransport):
                 preferred = scoped.exact_match(source.strip())
                 fixed["{elementAnchor}"] = preferred if preferred in labels else labels[0]
                 source = source.replace(source.strip(), "{elementAnchor}", 1)
-            masked, terms = scoped.mask_terms(source)
-            mapping = {**terms, **fixed}
+            masked, fixed_tokens, lexical_tokens, lexical_sources = scoped.mask_terms_classified(source)
+            slot_fixed_map = {**fixed_tokens, **fixed}
+            slot_lexical_map = dict(lexical_tokens)
+            mapping = {**slot_fixed_map, **slot_lexical_map}
             if mapping and group.container_type in STATIC_CONTAINERS:
-                remap = {}
+                remap: dict[str, str] = {}
                 for key in mapping:
                     while f"{{term{offset}}}" in original_tokens:
                         offset += 1
@@ -1703,8 +1723,21 @@ class OpenAICompatibleTranslator(OpenAICompatibleTransport):
                     offset += 1
                 pattern = re.compile("|".join(re.escape(key) for key in remap))
                 masked = pattern.sub(lambda match: remap[match.group(0)], masked)
-                mapping = {remap[key]: value for key, value in mapping.items()}
+                slot_fixed_map = {remap[key]: value for key, value in slot_fixed_map.items()}
+                slot_lexical_map = {remap[key]: value for key, value in slot_lexical_map.items()}
+                lexical_sources = {remap[key]: value for key, value in lexical_sources.items()}
+                mapping = {**slot_fixed_map, **slot_lexical_map}
+            if lexical_sources:
+                lex_pattern = re.compile("|".join(re.escape(key) for key in lexical_sources))
+                fixed_only_source = lex_pattern.sub(lambda match: lexical_sources[match.group(0)], masked)
+            else:
+                fixed_only_source = masked
             sources[unit.id] = masked, mapping
+            details[unit.id] = fixed_only_source, slot_fixed_map, slot_lexical_map
+        return sources, details
+
+    def _masked_group_sources(self, group: TranslationGroup, glossary: Glossary) -> dict[str, tuple[str, dict[str, str]]]:
+        sources, _details = self._masked_group_plan(group, glossary)
         return sources
 
     def _request_group_translation(
@@ -1717,13 +1750,42 @@ class OpenAICompatibleTranslator(OpenAICompatibleTransport):
         repair: bool = False,
     ) -> dict[str, str] | None:
         from .semantic_review import checks_for, review_fields_complete, review_hint, review_passed
-        from .sentence_protocol import content_reason, hint, joint_hint, parse, reference_sources, style_run_hint, style_runs, term_reason
+        from .sentence_protocol import (
+            content_reason,
+            hint,
+            joint_hint,
+            movable_term_runs,
+            parse,
+            reference_sources,
+            run_map_terms_match,
+            run_required_map_terms,
+            style_run_hint,
+            style_runs,
+            term_reason,
+        )
 
-        masked_sources = self._masked_group_sources(group, glossary)
+        masked_sources, slot_details = self._masked_group_plan(group, glossary)
         protocol_hint = hint(group) if getattr(self, "sentence_protocol_enabled", True) else ""
         semantic_checks = checks_for(group) if review and protocol_hint else {}
         semantic_retry = str(group.units[0].metadata.get("semantic_review_retry", "")) if semantic_checks and repair else ""
         grouped_styles = style_runs(group) if semantic_checks else []
+        movable_runs = movable_term_runs(group) if protocol_hint else []
+        active_movable_runs: list[tuple[list[int], dict[str, str], Counter[str]]] = []
+        for run in movable_runs:
+            run_lexical_map: dict[str, str] = {}
+            expected_tokens: Counter[str] = Counter()
+            for idx in run:
+                uid = group.units[idx - 1].id
+                masked_text = masked_sources[uid][0]
+                _fixed_src, _fixed_map, lex_map = slot_details[uid]
+                if lex_map:
+                    run_lexical_map.update(lex_map)
+                    for token in lex_map:
+                        expected_tokens[token] += masked_text.count(token)
+            if run_lexical_map:
+                active_movable_runs.append((run, run_lexical_map, expected_tokens))
+        movable_index_to_run = {idx: run_idx for run_idx, (run, _lmap, _exp) in enumerate(active_movable_runs) for idx in run}
+        all_movable_tokens = {token for _run, lmap, _exp in active_movable_runs for token in lmap}
         passage_note: dict[int, str] = {}
         for run in passage_runs(group.units):
             for position, unit_index in enumerate(run, start=1):
@@ -1783,10 +1845,35 @@ class OpenAICompatibleTranslator(OpenAICompatibleTransport):
             if group.layout_reflow
             else ""
         )
+        movable_term_hint = (
+            "同一连续同样式片段组内，可按自然中文语序将词汇术语标记 {termN} 移到同组其他编号，"
+            "但本组内每个 {termN} 必须恰好出现一次且不得移出该连续组。\n"
+            if active_movable_runs
+            else ""
+        )
+        quest_hints = list(
+            dict.fromkeys(
+                str(u.metadata.get("quest_context_hint") or "").strip()
+                for u in group.units
+                if u.metadata.get("quest_context_hint")
+            )
+        )
+        quest_context_line = (
+            f"任务语境（只读参考，确保流程与物品名一致）：{' | '.join(quest_hints[:2])}\n"
+            if quest_hints
+            else ""
+        )
+        book_format_hint = ""
+        if any(u.format == "patchouli-json" and "$(" in u.source_text for u in group.units):
+            book_format_hint += "Patchouli 宏要求：严格按原顺序原样保留所有 $(...) 与 $() 宏（含链接目标与提示参数），不可增删、改写或交换顺序。\n"
+        if any(u.format == "ftbquests-snbt" and ("&" in u.source_text or "{" in u.source_text) for u in group.units):
+            book_format_hint += "FTB 任务书格式要求：严格按原顺序原样保留所有 & 颜色码、{@pagebreak}、{image:...} 与 {键名} 引用，不可增删、合并或交换顺序。\n"
         prompt = (
             f"Minecraft 简体中文本地化：{task}以下{group.container_type}片段。\n"
             + (f"术语：{terms}\n" if term_hits else "")
             + official_line
+            + quest_context_line
+            + book_format_hint
             + (joint_hint(group, glossary) if protocol_hint else "")
             + self._font_hint()
             + "按片段阅读顺序理解上下文；保留占位符、§颜色码、URL、命令、换行语义，不增删事实。"
@@ -1795,6 +1882,7 @@ class OpenAICompatibleTranslator(OpenAICompatibleTransport):
             + item_key_hint(group.units)
             + layout_hint
             + passage_hint
+            + movable_term_hint
             + ("仅输出 @@序号@@译文，不要解释或 Markdown。\n" if not protocol_hint else "")
             + ("若全部草稿准确且格式完整，仅输出 @@OK@@；否则输出全部片段的修订译文，保留原文中的 {termN} 标记。\n"
                if review and not semantic_checks else "")
@@ -1890,9 +1978,9 @@ class OpenAICompatibleTranslator(OpenAICompatibleTransport):
             return None
         if protocol_hint and content.startswith("{"):
             parsed = _fold_trailing_layout_punctuation(group, parsed, masked_sources)
-        targets: dict[str, str] = {}
+        cleaned_parsed: dict[int, str] = {}
         for index, unit in enumerate(group.units, start=1):
-            masked, term_map = masked_sources[unit.id]
+            masked, _term_map = masked_sources[unit.id]
             candidate = parsed[index]
             if candidate:
                 cleaned = strip_meta_response(masked, candidate)
@@ -1900,7 +1988,50 @@ class OpenAICompatibleTranslator(OpenAICompatibleTransport):
                     self._reject_group_unit(unit, group, "meta_response", review, request_type=request_type, candidate=candidate, submitted=masked)
                     return None
                 candidate = cleaned
-            if group.layout_reflow and not candidate and not PLACEHOLDER_RE.search(masked):
+            cleaned_parsed[index] = candidate
+        # Validate run-level multiset conservation for pure lexical {termN} inside
+        # movable same-style runs before per-slot structural checks run.
+        if active_movable_runs and not acknowledged:
+            for run, run_lexical_map, expected_tokens in active_movable_runs:
+                joined_run = "".join(cleaned_parsed[i] for i in run)
+                actual_tokens: Counter[str] = Counter()
+                foreign_token = False
+                for match in PLACEHOLDER_RE.finditer(joined_run):
+                    tok = match.group(0)
+                    if tok in run_lexical_map:
+                        actual_tokens[tok] += 1
+                    elif tok in all_movable_tokens:
+                        foreign_token = True
+                if foreign_token or actual_tokens != expected_tokens:
+                    first_unit = group.units[run[0] - 1]
+                    if semantic_checks:
+                        group.units[0].metadata["semantic_review_retry"] = "连续片段组内的术语标记缺失、重复或跨组移动（structural_token）"
+                    self._reject_group_unit(
+                        first_unit,
+                        group,
+                        "structural_token",
+                        review,
+                        request_type=request_type,
+                        candidate=cleaned_parsed[run[0]],
+                        submitted=masked_sources[first_unit.id][0],
+                    )
+                    return None
+        targets: dict[str, str] = {}
+        for index, unit in enumerate(group.units, start=1):
+            masked, term_map = masked_sources[unit.id]
+            candidate = cleaned_parsed[index]
+            run_idx = movable_index_to_run.get(index)
+            if run_idx is not None and not acknowledged:
+                _run, run_lexical_map, _exp = active_movable_runs[run_idx]
+                fixed_only_source, slot_fixed_map, _slot_lex = slot_details[unit.id]
+                candidate_for_slot = Glossary.restore_terms(candidate, run_lexical_map) if candidate else candidate
+                slot_masked_source = fixed_only_source
+                slot_term_map = slot_fixed_map
+            else:
+                candidate_for_slot = candidate
+                slot_masked_source = masked
+                slot_term_map = term_map
+            if group.layout_reflow and not candidate_for_slot and not PLACEHOLDER_RE.search(slot_masked_source):
                 # Reflow may legitimately leave a slot empty when the source
                 # carried no placeholder that must survive.
                 targets[unit.id] = ""
@@ -1908,10 +2039,10 @@ class OpenAICompatibleTranslator(OpenAICompatibleTransport):
                 continue
             target, reason = self._finish_candidate(
                 unit,
-                candidate,
+                candidate_for_slot,
                 layout_reflow=group.layout_reflow,
-                masked_source=masked,
-                term_map=term_map,
+                masked_source=slot_masked_source,
+                term_map=slot_term_map,
             )
             if target is None:
                 if semantic_checks:
@@ -1937,6 +2068,13 @@ class OpenAICompatibleTranslator(OpenAICompatibleTransport):
                 status="ok",
                 review=review,
             )
+        if active_movable_runs:
+            for run, _run_lexical_map, _exp in active_movable_runs:
+                run_units = [group.units[i - 1] for i in run]
+                expected_map_terms = run_required_map_terms(run_units, glossary)
+                if expected_map_terms and not run_map_terms_match("".join(targets[u.id] for u in run_units), expected_map_terms):
+                    self._record_failure("map_term_conflict", self._group_diagnostic(group))
+                    return None
         if protocol_hint:
             reason = content_reason(group, targets) or term_reason(group, targets, glossary)
             if reason:
@@ -1995,6 +2133,21 @@ class OpenAICompatibleTranslator(OpenAICompatibleTransport):
             masked, term_map = masked_sources[unit.id]
             official_block = self._official_terms_block(unit.source_text, unit=unit, group=group)
             official_line = f"{official_block}\n" if official_block else ""
+            fmt_counts = Counter(FORMAT_CODE_RE.findall(masked))
+            fmt_hint = ""
+            if fmt_counts and max(fmt_counts.values()) >= 2:
+                summary = "、".join(f"{code}×{n}" for code, n in fmt_counts.items())
+                fmt_hint = (
+                    "颜色码精确计数要求（译文必须保留完全相同数量的每个 § 颜色码，不可合并或增删；"
+                    f"若同一英文短语内有连续同色码，请在对应中文词组内分段保留）：{summary}。\n"
+                )
+            quest_ctx = str(unit.metadata.get("quest_context_hint") or "").strip()
+            if quest_ctx:
+                fmt_hint += f"任务语境（只读参考，确保流程与物品名一致）：{quest_ctx}\n"
+            if unit.format == "patchouli-json" and "$(" in masked:
+                fmt_hint += "Patchouli 宏要求：严格按原顺序原样保留所有 $(...) 与 $() 宏，不可增删、改写或交换顺序。\n"
+            elif unit.format == "ftbquests-snbt" and ("&" in masked or "{" in masked):
+                fmt_hint += "FTB 任务书格式要求：严格按原顺序原样保留所有 & 颜色码、{@pagebreak}、{image:...} 与 {键名} 引用，不可增删、合并或交换顺序。\n"
             prompt = (
                 "你是 Minecraft Java 整合包的中文本地化编辑。以下是同一文本块，翻译其中指定片段为自然简体中文。"
                 "保留占位符、§颜色码、URL、命令和换行；不得添加原文没有的信息。"
@@ -2003,6 +2156,7 @@ class OpenAICompatibleTranslator(OpenAICompatibleTransport):
                 + item_key_hint([unit])
                 + f"文件：{group.file_path}\n位置：{group.context}\n"
                 + official_line
+                + fmt_hint
                 + self._font_hint()
                 + _term_meaning_hint(term_map)
                 + f"完整文本块：\n{context}\n\n"

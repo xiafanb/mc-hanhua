@@ -448,13 +448,21 @@ def can_receive_shared_target(unit: TextUnit) -> bool:
     return is_shareable_canonical(unit)
 
 
-def share_existing_canonical_targets(units: list[TextUnit]) -> int:
+def share_existing_canonical_targets(
+    units: list[TextUnit],
+    *,
+    validator: Any = None,
+) -> int:
     """Copy an already-known target onto same-key units that still need one.
 
     A donor's target was validated for the *donor's* span, and an object-keyed
     group can hold differently worded occurrences, so every recipient re-enters
-    ``quality.validate_reuse``: a target that does not satisfy the recipient's
-    own tokens is left unassigned for the normal translation path.
+    ``quality.validate_reuse`` (or caller-supplied *validator*): a target that
+    does not satisfy the recipient's own tokens is left unassigned for the
+    normal translation path.
+
+    Manual revisions (``desktop_revision``), skipped units (``desktop_skip``),
+    and source-unchanged fallbacks never donate targets to sibling contexts.
     """
 
     from .quality import validate_reuse
@@ -465,18 +473,29 @@ def share_existing_canonical_targets(units: list[TextUnit]) -> int:
         existing = [
             member.final_target
             for member in members
-            if member.final_target not in (None, "") and is_shareable_canonical(member)
+            if member.final_target not in (None, "")
+            and member.final_target != member.source_text
+            and not member.metadata.get("desktop_skip")
+            and not member.metadata.get("desktop_revision")
+            and is_shareable_canonical(member)
         ]
         distinct = set(existing)
         if len(distinct) != 1:
             continue
         target = existing[0]
         for member in members:
-            if can_receive_shared_target(member):
-                result = validate_reuse(member, target)
-                if result.normalized is None:
+            if (
+                can_receive_shared_target(member)
+                and not member.metadata.get("desktop_skip")
+                and not member.metadata.get("desktop_revision")
+            ):
+                if validator is not None:
+                    normalized = validator(member, target)
+                else:
+                    normalized = validate_reuse(member, target).normalized
+                if normalized is None:
                     continue
-                member.final_target = result.normalized
+                member.final_target = normalized
                 member.metadata["canonical_role"] = "follower"
                 shared += 1
     return shared

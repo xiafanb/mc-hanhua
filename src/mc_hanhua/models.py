@@ -71,6 +71,10 @@ FAILURE_REASON_LABELS = {
     "definition_failed": "自动术语定译未通过",
     "discovery_failed": "自动术语抽取未通过",
     "coverage_failed": "自动术语查漏未通过",
+    "mod_format_token": "模组格式符不匹配",
+    "modpack_source_conflict": "多来源原文冲突跳过",
+    "patchouli_macro": "Patchouli 手册宏不匹配",
+    "ftbquest_format_token": "FTB 任务书格式标记不匹配",
 }
 
 

@@ -28,7 +28,7 @@ from .events import (
     user_logs_disabled,
 )
 from .extractors import GenericJsonTextPlugin, JsonLangPlugin, LegacyLangPlugin, McfunctionPlugin, NbtTextPlugin
-from .font_overrides import scan_font_overrides
+from .font_overrides import FontOverrides, scan_font_overrides
 from .glossary import Glossary
 from .memory import TranslationMemory
 from .mod_assets import ModAssetLibrary, default_mod_assets_root, sha256_file
@@ -37,9 +37,11 @@ from .official_terms import OfficialTermIndex
 from .plugins import PluginRegistry
 from .policy import POLICY_IMMUTABLE_ID, POLICY_IMMUTABLE_MATCH, POLICY_TRANSLATABLE, POLICY_UNKNOWN, apply_unit_policy, should_send_to_ai
 from .quality import (
+    INTENTIONAL_KEEP,
     MEMORY_DB_FILENAME,
     build_translation_groups,
     estimate_group_requests,
+    keepable_short_label,
     quality_memory_context,
     semantic_owner,
     unit_outcome_status,
@@ -1108,6 +1110,8 @@ def _validated_candidate(
     *,
     origin: str,
     official_terms: OfficialTermIndex | None = None,
+    check_map_terms: bool = True,
+    exempt_map_terms: frozenset[str] = frozenset(),
 ) -> str | None:
     """Normalize and validate every reusable/model candidate at one gate.
 
@@ -1119,7 +1123,7 @@ def _validated_candidate(
 
     from .quality import INTENTIONAL_KEEP, validate_reuse
 
-    result = validate_reuse(unit, candidate)
+    result = validate_reuse(unit, candidate, check_map_terms=check_map_terms, exempt_map_terms=exempt_map_terms)
     normalized, reason = result.normalized, result.reason
     if reason is None and normalized is not None and _reuse_conflicts_official(unit, normalized, official_terms):
         reason = "official_term_conflict"
@@ -1577,6 +1581,127 @@ def _reuse_conflicts_official(unit: TextUnit, candidate: str, official_terms: Of
     return official_terms.validate_candidate(unit.source_text, candidate, key=key, role=_official_role_for_unit(unit)) is not None
 
 
+def _bind_movable_term_runs(
+    runs: list[list[TextUnit]],
+    glossary: Glossary,
+    memory: TranslationMemory,
+    official_terms: OfficialTermIndex | None,
+    font_overrides: FontOverrides | None,
+) -> tuple[dict[str, tuple[str, str]], set[str]]:
+    """Validate reusable candidates for movable-term runs as atomic transactions.
+
+    Returns ``(bound_targets, skip_partial_ids)`` where:
+    - ``bound_targets[uid] = (normalized_target, source_kind)`` holds members of
+      complete runs that passed per-slot grammar AND exact run-level map-term
+      conservation (rejecting both 0-occurrence drops and >=2 cross-mixed duplicates).
+    - ``skip_partial_ids`` marks members of incomplete or mismatched runs so no
+      slot can be reused in isolation.
+    """
+    from .sentence_protocol import validate_movable_term_run
+
+    bound: dict[str, tuple[str, str]] = {}
+    skip_partial: set[str] = set()
+    for run_units in runs:
+        candidates: dict[str, str] = {}
+        origins: dict[str, str] = {}
+        for unit in run_units:
+            if unit.final_target is not None:
+                candidates[unit.id] = unit.final_target
+                origins[unit.id] = "preset"
+                continue
+            memory_context = quality_memory_context(unit)
+            remembered = memory.get(unit.source_text, memory_context)
+            if remembered is not None and font_overrides and font_overrides.new_in(unit.source_text, remembered):
+                remembered = None
+            if remembered is not None and remembered == unit.source_text:
+                remembered = None
+            if remembered is not None:
+                candidates[unit.id] = remembered
+                origins[unit.id] = "memory"
+        if not candidates:
+            continue
+        if len(candidates) != len(run_units):
+            # Incomplete run: refuse partial memory reuse and non-manual presets
+            # so the whole run re-translates together; manual revisions remain
+            # subject to the post-translation full-run snapshot check.
+            for unit in run_units:
+                if origins.get(unit.id) == "preset" and not unit.metadata.get("desktop_revision"):
+                    unit.final_target = None
+                if not unit.metadata.get("desktop_revision"):
+                    skip_partial.add(unit.id)
+            continue
+        normalized, reason = validate_movable_term_run(
+            run_units,
+            candidates,
+            glossary,
+            member_validator=lambda u, c, exempt: (
+                (val := _validated_candidate(
+                    u, c, origin=origins[u.id], official_terms=official_terms, exempt_map_terms=exempt,
+                )),
+                None if val is not None else "validation_failed",
+            ),
+        )
+        if normalized is not None and reason is None:
+            for unit in run_units:
+                bound[unit.id] = (normalized[unit.id], origins[unit.id])
+        else:
+            # Cross-mixed (0 or >=2 occurrences) or invalid member: refuse whole run.
+            for unit in run_units:
+                if origins.get(unit.id) == "preset" and not unit.metadata.get("desktop_revision"):
+                    unit.final_target = None
+                skip_partial.add(unit.id)
+    return bound, skip_partial
+
+
+def _verify_movable_term_runs_snapshot(
+    units: list[TextUnit],
+    glossary: Glossary,
+    *,
+    retry_plan=None,
+    manual_targets: dict[str, str] | None = None,
+) -> None:
+    """Enforce run-level map-term conservation across full snapshots (incl. desktop_skip).
+
+    Builds the published text of every slot in any affected movable run (one
+    where at least one member carries a translation) and refuses publication
+    whenever the run has unresolved/untranslated members or breaks exact term
+    multiset conservation.
+    """
+    from .sentence_protocol import STATIC_CONTAINERS, movable_term_runs, run_map_terms_match, run_required_map_terms
+
+    static_units = [u for u in units if semantic_owner(u)[1] in STATIC_CONTAINERS]
+    if not static_units:
+        return
+    for group in build_translation_groups(static_units):
+        for run in movable_term_runs(group):
+            run_units = [group.units[i - 1] for i in run]
+            expected = run_required_map_terms(run_units, glossary)
+            if not expected:
+                continue
+            has_translated = any(
+                u.final_target is not None and u.final_target != u.source_text
+                for u in run_units
+            )
+            touched_manual = any(u.metadata.get("desktop_revision") for u in run_units)
+            if not has_translated and not touched_manual:
+                continue
+            has_unresolved = any(
+                u.final_target is None or (u.final_target == u.source_text and u.source_text.strip())
+                for u in run_units
+            )
+            published = "".join(
+                u.final_target if u.final_target is not None else u.source_text
+                for u in run_units
+            )
+            if not run_map_terms_match(published, expected) or (
+                has_unresolved and (retry_plan is not None or touched_manual)
+            ):
+                if retry_plan is not None:
+                    raise ValueError("补翻破坏了连续段术语守恒，已中止发布。")
+                if manual_targets:
+                    raise ValueError("修订校验失败：map_term_conflict")
+
+
 def _bind_split_terms(group, terms, memory, official_terms, font_overrides) -> set[str]:
     """Prevent a partial memory hit from removing part of a name before grouping."""
     from .quality import validate_reuse
@@ -1644,12 +1769,13 @@ def translate_units(
     reviewed_static = translator.name == "openai-compatible" and getattr(translator, "sentence_protocol_enabled", True)
     guarded_ids: set[str] = set()
     split_groups = []
+    movable_runs: list[list[TextUnit]] = []
     skip_partial_memory: set[str] = set()
     has_names = (any(e.note.startswith("auto:") for e in glossary.entries)
                  or any(unit.metadata.get("map_glossary_entries") for unit in units))
     if reviewed_static or has_names:
         from .semantic_review import checks_for
-        from .sentence_protocol import STATIC_CONTAINERS, instruction_blocks, split_terms
+        from .sentence_protocol import STATIC_CONTAINERS, instruction_blocks, movable_term_runs, run_required_map_terms, split_terms
 
         static_units = [unit for unit in units if semantic_owner(unit)[1] in STATIC_CONTAINERS
                         and not policy_blocks_canonical_share(unit) and unit.id not in protected_content]
@@ -1661,6 +1787,11 @@ def translate_units(
                 guarded_ids.update(unit.id for unit in group.units)
             if has_names and (terms := split_terms(group, glossary)):
                 split_groups.append((group, terms))
+            if has_names:
+                for run in movable_term_runs(group):
+                    run_units = [group.units[i - 1] for i in run]
+                    if run_required_map_terms(run_units, glossary):
+                        movable_runs.append(run_units)
     for unit in units:
         if unit.id in guarded_ids:
             unit.metadata["semantic_review_cache"] = True
@@ -1670,6 +1801,8 @@ def translate_units(
             apply_unit_policy(unit)
     for group, terms in split_groups:
         skip_partial_memory.update(_bind_split_terms(group, terms, memory, official_terms, font_overrides))
+    movable_bound, movable_skip = _bind_movable_term_runs(movable_runs, glossary, memory, official_terms, font_overrides)
+    skip_partial_memory.update(movable_skip)
     assign_canonical_keys(units)
     from .passage_layout import PASSAGE_METADATA
     from .passage_revisions import revalidate_groups
@@ -1684,6 +1817,15 @@ def translate_units(
         if unit.metadata.get(PASSAGE_METADATA):
             # Bound passage member: checked as a whole above; the per-member
             # line-shape repair must not rewrite the moved breaks.
+            reused += 1
+            continue
+        if unit.id in movable_bound:
+            bound_target, bound_origin = movable_bound[unit.id]
+            unit.final_target = bound_target
+            if bound_origin == "memory":
+                memory_context = quality_memory_context(unit)
+                if bound_target != memory.get(unit.source_text, memory_context):
+                    memory.put(unit.source_text, bound_target, memory_context, "layout-newline-normalized")
             reused += 1
             continue
         if unit.final_target is not None:
@@ -1744,7 +1886,24 @@ def translate_units(
             unit.suggested_target = _validated_candidate(unit, seed, origin="seed", official_terms=official_terms) if seed is not None else None
         pending.append(unit)
 
-    reused += share_existing_canonical_targets(pending)
+    share_pool = [
+        unit
+        for unit in units
+        if unit.id not in skip_partial_memory
+        and unit.id not in guarded_ids
+        and not unit.metadata.get("desktop_skip")
+        and not unit.metadata.get(PASSAGE_METADATA)
+    ]
+
+    def _validate_shared(member: TextUnit, cand: str) -> str | None:
+        if font_overrides and font_overrides.new_in(member.source_text, cand):
+            return None
+        return _validated_candidate(member, cand, origin="canonical-shared", official_terms=official_terms)
+
+    reused += share_existing_canonical_targets(share_pool, validator=_validate_shared)
+    for unit in pending:
+        if unit.final_target is not None:
+            memory.put(unit.source_text, unit.final_target, quality_memory_context(unit), "canonical-shared")
     pending = [unit for unit in pending if unit.final_target is None]
     leaders = select_canonical_leaders(pending)
     followers = [unit for unit in pending if unit.metadata.get("canonical_role") == "follower"]
@@ -1909,10 +2068,23 @@ def translate_units(
         def checkpoint_group(group, targets: dict[str, str]) -> None:
             _log_ai_result(group, targets, int(getattr(translator, "groups_completed", 0)) + 1)
             nonlocal translated, reused, checkpointed_groups, processed_groups
+            from .sentence_protocol import movable_term_runs, run_map_terms_match, run_required_map_terms, slot_exempt_movable_terms
+
             history_reuse = group.review_only and not group.requires_review
             staged: list[tuple[TextUnit, str]] = []
             atomic = any(unit.metadata.get("sentence_atomic_group") for unit in group.units)
             refused = False
+            group_movable_runs = [
+                (run_units, expected)
+                for run in movable_term_runs(group)
+                for run_units in [[group.units[i - 1] for i in run]]
+                if (expected := run_required_map_terms(run_units, glossary))
+            ]
+            exempt_by_unit: dict[str, frozenset[str]] = {
+                u.id: slot_exempt_movable_terms(u, expected, glossary)
+                for run_units, expected in group_movable_runs
+                for u in run_units
+            }
             for unit in group.units:
                 if policy_blocks_canonical_share(unit):
                     keep_original_target(unit)
@@ -1931,11 +2103,27 @@ def translate_units(
                     # made), so the report counts it as a deliberate keep; a unit
                     # whose provider returned nothing stays ``pending``.
                     continue
-                normalized = _validated_candidate(unit, target, origin="model-checkpoint", official_terms=official_terms)
+                normalized = _validated_candidate(
+                    unit,
+                    target,
+                    origin="model-checkpoint",
+                    official_terms=official_terms,
+                    exempt_map_terms=exempt_by_unit.get(unit.id, frozenset()),
+                )
                 if normalized is None:
                     refused = True
                     continue
                 staged.append((unit, normalized))
+            if group_movable_runs and staged:
+                staged_by_id = {unit.id: value for unit, value in staged}
+                rejected_run_ids: set[str] = set()
+                for run_units, expected in group_movable_runs:
+                    run_values = [staged_by_id.get(u.id, u.final_target) for u in run_units]
+                    if any(val is None for val in run_values) or not run_map_terms_match("".join(val or "" for val in run_values), expected):
+                        rejected_run_ids.update(u.id for u in run_units)
+                        refused = True
+                if rejected_run_ids:
+                    staged = [(unit, value) for unit, value in staged if unit.id not in rejected_run_ids]
             if atomic and refused:
                 refused_group_units.update(unit.id for unit in group.units)
                 staged.clear()
@@ -2077,6 +2265,7 @@ def translate_units(
 
     applied, leader_conflicts = apply_leader_targets(units)
     reused += applied
+    leader_by_id = {leader.id: leader for leader in leaders}
     for unit in followers:
         if unit.final_target is not None:
             candidate = _validated_candidate(unit, unit.final_target, origin="canonical-shared", official_terms=official_terms)
@@ -2087,8 +2276,17 @@ def translate_units(
                 unit.final_target = unit.source_text
                 reused = max(0, reused - 1)
                 skipped += 1
-        elif unit.id not in {leader.id for leader in leaders}:
-            skipped += 1
+        else:
+            leader = leader_by_id.get(str(unit.metadata.get("canonical_leader") or ""))
+            if (
+                leader is not None
+                and isinstance(leader.metadata.get(INTENTIONAL_KEEP), dict)
+                and not unit.metadata.get(INTENTIONAL_KEEP)
+                and keepable_short_label(unit.source_text)
+            ):
+                unit.metadata[INTENTIONAL_KEEP] = dict(leader.metadata[INTENTIONAL_KEEP])
+            elif unit.id not in leader_by_id:
+                skipped += 1
     unified, conflicts = _unify_same_source_targets(units, memory, glossary)
     canonical_conflicts = audit_canonical_consistency(units)
     translator.consistency_unified = int(getattr(translator, "consistency_unified", 0)) + unified + applied
@@ -2574,6 +2772,13 @@ def _process_nested_archives(
             if remaining_ai is not None:
                 remaining_ai = max(0, remaining_ai - consumed_groups)
             skipped += sum(bool(u.metadata.get("desktop_skip")) for u in scan_result.text_units)
+            if retry_plan is not None or manual_targets:
+                _verify_movable_term_runs_snapshot(
+                    scan_result.text_units,
+                    glossary,
+                    retry_plan=retry_plan,
+                    manual_targets=manual_targets,
+                )
             reused += sum(entry.keys_covered for entry in archive_coverage if entry.match_type == "full")
             nested_baseline = take_baseline(archive_root, scan_result)
             try:
@@ -3063,6 +3268,13 @@ def run_translation(
         finally:
             run_ledger.add_wall_ms("body_translation", int((time.monotonic() - body_started) * 1000))
         skipped += sum(bool(u.metadata.get("desktop_skip")) for u in scan_result.text_units)
+        if retry_plan is not None or manual_targets:
+            _verify_movable_term_runs_snapshot(
+                scan_result.text_units,
+                glossary,
+                retry_plan=retry_plan,
+                manual_targets=manual_targets,
+            )
         reused += sum(entry.keys_covered for entry in mod_coverage if entry.match_type == "full")
         member_reason = lambda unit, target: "official_term_conflict" if _reuse_conflicts_official(unit, target, official_index) else None  # noqa: E731
         sentence_stats: dict[str, object] = {"enabled": bool(passage_sentence)}

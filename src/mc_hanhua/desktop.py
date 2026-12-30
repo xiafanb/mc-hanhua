@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 import traceback
@@ -57,11 +58,29 @@ def _register_ui_font(app) -> None:
     app.setFont(QFont(families[0] if families else "Microsoft YaHei UI", 10))
 
 
+def _configure_webengine_rendering() -> None:
+    """Avoid Windows ANGLE/GLES shared-context green-screen on frameless WebEngine restore.
+
+    When Chromium's GPU compositor fails to recreate a virtualized GLES context
+    after backgrounding/occlusion, QtWebEngine paints a solid green framebuffer.
+    Disabling GPU compositing keeps our HTML desktop UI crisp and immune to GPU
+    surface loss. Users can opt back in via ``MC_HANHUA_ENABLE_GPU=1``.
+    """
+
+    if os.environ.get("MC_HANHUA_ENABLE_GPU") == "1":
+        return
+    flag = "--disable-gpu-compositing"
+    existing = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "").strip()
+    if flag not in existing.split():
+        os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = f"{existing} {flag}".strip()
+
+
 def main(argv: list[str] | None = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
     # Must run before any HTTPS request and before Qt spawns its network
     # child processes, which inherit the environment as-is.
     sanitize_ssl_keylog_env()
+    _configure_webengine_rendering()
     request = _parse_startup_request(argv)
     profiler = StartupProfiler(request.startup_profile)
     profiler.mark("python_entry")

@@ -13,7 +13,7 @@ from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDragMoveEvent, QDro
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QSystemTrayIcon, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QMessageBox, QSystemTrayIcon, QVBoxLayout, QWidget
 
 from mc_hanhua.gui_support import StartupRequest
 from mc_hanhua.map_version import default_output_path
@@ -130,7 +130,11 @@ class HtmlMainWindow(QMainWindow):
         for child in self.view.findChildren(QWidget):
             child.setAcceptDrops(True)
         self._drop_hovering = False
+        self._render_crash_count = 0
+        self._render_crash_reset_epoch = 0
+        self._render_reload_scheduled = False
         self.view.loadFinished.connect(self._on_page_loaded)
+        self.view.renderProcessTerminated.connect(self._on_render_process_terminated)
         self.view.titleChanged.connect(self._on_title)
         self.view.setUrl(QUrl.fromLocalFile(str(app_page_path().resolve())))
         if self.startup_request.html_self_test:
@@ -151,6 +155,10 @@ class HtmlMainWindow(QMainWindow):
     def _on_title(self, title: str) -> None:
         if title.startswith("SHELL_READY"):
             self._page_ready = True
+            self._render_reload_scheduled = False
+            if self._render_crash_count > 0:
+                epoch = self._render_crash_reset_epoch
+                QTimer.singleShot(15000, lambda ep=epoch: self._reset_render_crash_count(ep))
             self._mark("webchannel_hello")
             if self._profiler is not None and getattr(self._profiler, "enabled", False):
                 report_path = self.startup_request.report_path
@@ -251,7 +259,7 @@ class HtmlMainWindow(QMainWindow):
         clamped = clamp_zoom(factor)
         self._page_zoom = clamped
         self.view.setZoomFactor(clamped)
-        self.push_snapshot(self.controller.snapshot(ok=True))
+        self.push_snapshot(self.controller.snapshot(ok=True, compact=True))
         return clamped
 
     def _zoom_step(self, delta: float) -> None:
@@ -268,12 +276,49 @@ class HtmlMainWindow(QMainWindow):
         if handle is not None:
             handle.startSystemResize(edges)
 
+    def _reset_render_crash_count(self, epoch: int) -> None:
+        if not self._closing and self._page_ready and self._render_crash_reset_epoch == epoch:
+            self._render_crash_count = 0
+
+    def _on_render_process_terminated(self, _status, _exit_code: int) -> None:
+        if self._closing:
+            return
+        self._page_ready = False
+        self._snapshot_in_flight = False
+        self._pending_snapshot = None
+        self._render_crash_reset_epoch += 1
+        self._render_crash_count += 1
+        # Bound automatic recovery so a broken graphics/WebEngine environment
+        # never spins in an infinite crash-reload loop.
+        if self._render_crash_count > 2:
+            if not self.startup_request.html_self_test:
+                QMessageBox.warning(
+                    self,
+                    "MC 汉化器",
+                    "界面渲染进程多次异常退出，已停止自动重载。请重启程序或检查显卡驱动/环境变量设置。",
+                )
+            return
+        if self._render_reload_scheduled:
+            return
+        self._render_reload_scheduled = True
+        delay_ms = 400 * self._render_crash_count
+        QTimer.singleShot(delay_ms, self._reload_after_render_crash)
+
+    def _reload_after_render_crash(self) -> None:
+        self._render_reload_scheduled = False
+        if self._closing:
+            return
+        self.view.reload()
+
     def changeEvent(self, event: QEvent) -> None:
         super().changeEvent(event)
         # Keep the in-page title bar glyph in sync with Win+Arrow snapping and
         # any other state change the HTML cannot observe by itself.
         if event.type() == QEvent.Type.WindowStateChange and not self._closing:
-            self.push_snapshot(self.controller.snapshot())
+            self.view.update()
+            self.push_snapshot(self.controller.snapshot(compact=True))
+        elif event.type() == QEvent.Type.ActivationChange and not self._closing and self.isActiveWindow():
+            self.view.update()
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
         etype = event.type()
@@ -651,7 +696,7 @@ class HtmlMainWindow(QMainWindow):
         self.controller._log("开始扫描资源", kind="stage")
         from mc_hanhua.gui_workers import ScanPreviewWorker
 
-        self.scan_worker = ScanPreviewWorker(input_path)
+        self.scan_worker = ScanPreviewWorker(input_path, task_kind=self.controller.task_kind)
         self.scan_worker.completed.connect(self._on_scan)
         self.scan_worker.failed.connect(self._on_scan_failed)
         self.scan_worker.finished.connect(self._scan_finished)
@@ -716,16 +761,16 @@ class HtmlMainWindow(QMainWindow):
         self.worker.failed.connect(self._on_failed)
         self.worker.finished.connect(self._on_worker_finished)
         self.worker.start()
-        return self.controller.snapshot(ok=True)
+        return self.controller.snapshot(ok=True, compact=True)
 
     def _stop(self) -> dict:
         worker = self.scan_worker if self.scan_worker is not None and self.scan_worker.isRunning() else self.worker
         if worker is None:
-            return self.controller.snapshot()
+            return self.controller.snapshot(compact=True)
         self.controller.stop_requested = True
         self.controller.state = "stopping"
         worker.request_stop()
-        return self.controller.snapshot(ok=True)
+        return self.controller.snapshot(ok=True, compact=True)
 
     def _on_progress(self, event) -> None:
         self.push_snapshot(self.controller.on_progress(event))
@@ -819,6 +864,8 @@ class HtmlMainWindow(QMainWindow):
         target = unique_output_path(old.with_name(old.stem + "_修订" + old.suffix))
         options = self.controller.translation_options()
         options["expected_fingerprint"] = manifest.input_fingerprint
+        if manifest.task_kind:
+            options["task_kind"] = manifest.task_kind
         from mc_hanhua.gui_workers import TranslationWorker
         from mc_hanhua.translator import GlossaryOnlyTranslator
 
@@ -847,6 +894,16 @@ class HtmlMainWindow(QMainWindow):
         self.controller.set_input(Path(item["input"]))
         self.controller.set_output(Path(item["output"]))
         if item.get("state") == "paused":
+            from mc_hanhua.task_records import load_manifest
+
+            out_path = Path(item["output"])
+            manifest_path = out_path.parent / ".mc-hanhua" / (out_path.name + ".task.json")
+            try:
+                manifest = load_manifest(manifest_path)
+                if manifest.task_kind:
+                    self.controller.task_kind = manifest.task_kind
+            except (OSError, ValueError):
+                pass
             self.controller.resume_pending = True
             self.controller.state = "paused"
         return self.controller.snapshot(ok=True)

@@ -41,6 +41,8 @@ from .translator import (
 AUTO_GLOSSARY_FILENAME = "auto_glossary.json"
 AUTO_GLOSSARY_PRIORITY = 40
 AUTO_GLOSSARY_NOTE = "auto:map-v3"
+AUTO_GLOSSARY_CASE_NOTE = "auto:map-v3:case"
+AUTO_GLOSSARY_NAME_SUFFIX = ":name"
 SCHEMA_VERSION = 3
 PROMPT_VERSION = "unattended-v9"
 GLOSSARY_STEPS = {
@@ -61,6 +63,15 @@ KINDS = {"character", "place", "item", "puzzle", "label"}
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _LABEL_PREFIXES = frozenset("open close reset toggle activate deactivate enable disable remove check return find press click all the to from".split())
 _GRAMMAR_WORDS = frozenset("on off is are was were be been being the a an to from for of with by".split())
+_AUTO_STOPWORDS = frozenset(
+    "this that these those other others another you your yours we us our ours they them their theirs "
+    "he him his she her hers it its me my mine all some any no not none both each every either neither "
+    "one ones here there where when while what which who whom whose why how and or but nor so yet if "
+    "then else than as at by for from in into of off on onto out over to up with without about above "
+    "after again against before below between during under until is am are was were be been being have "
+    "has had do does did will would shall should can could may might must the a an very too just only "
+    "also still even now ever never always more most less least much many few such own same".split()
+)
 
 
 class _GlossaryProgress:
@@ -247,7 +258,7 @@ def label_seeds(units: list[TextUnit], records: list[Evidence], base: Glossary) 
         if not words or (len(words) > 1 and len({w.casefold() for w in words}) == 1):
             continue
         source = " ".join(words)
-        if len(source) < 2 or base.has_entry(source):
+        if len(source) < 2 or source.casefold() in _AUTO_STOPWORDS or base.has_entry(source):
             continue
         seeds.append({"source": source, "aliases": [], "kind": "label", "evidence": by_unit[u.id]})
     return seeds
@@ -491,11 +502,19 @@ def _apply(decisions: list[dict], units: list[TextUnit], base: Glossary) -> list
     for d in decisions:
         if d.get("status") not in {"accepted", "preserved"}:
             continue
+        is_preserved = d["status"] == "preserved"
+        auto_uncertain = is_preserved and d.get("reason") == "automatic_uncertainty_preservation"
         for alias in d["aliases"]:
             if base.has_entry(alias):
                 continue
-            target = alias if d["status"] == "preserved" else d["target"]
-            entry = GlossaryEntry(alias, target, AUTO_GLOSSARY_NOTE, AUTO_GLOSSARY_PRIORITY)
+            if auto_uncertain and alias.strip().casefold() in _AUTO_STOPWORDS:
+                continue
+            target = alias if is_preserved else d["target"]
+            exact_case = is_preserved and target == alias and alias.isupper() and any(ch.isalpha() for ch in alias)
+            note = AUTO_GLOSSARY_CASE_NOTE if exact_case else AUTO_GLOSSARY_NOTE
+            if d.get("kind") == "character":
+                note += AUTO_GLOSSARY_NAME_SUFFIX
+            entry = GlossaryEntry(alias, target, note, AUTO_GLOSSARY_PRIORITY)
             if d["scope"] == "global":
                 entries[alias.casefold()] = entry
             else:
@@ -653,8 +672,12 @@ def resolve_decisions(
         proven = [d for d in decisions if d["source"].casefold() == key and d["status"] in {"accepted", "preserved"}]
         if not proven:
             decisions = [d for d in decisions if d["source"].casefold() != key]
-            decisions.extend(_decisions([{"source": c.term, "target": c.term, "status": "preserved", "scope": "evidence",
-                                          "evidence": list(c.evidence), "reason": "automatic_uncertainty_preservation"}], [c], records))
+            if c.term.strip().casefold() in _AUTO_STOPWORDS:
+                decisions.extend(_decisions([{"source": c.term, "target": "", "status": "skip", "scope": "evidence",
+                                              "evidence": list(c.evidence), "reason": "stopword_not_preserved"}], [c], records))
+            else:
+                decisions.extend(_decisions([{"source": c.term, "target": c.term, "status": "preserved", "scope": "evidence",
+                                              "evidence": list(c.evidence), "reason": "automatic_uncertainty_preservation"}], [c], records))
             continue
         # Do not destroy valid scoped names or force ordinary polysemous words
         # into English merely because a model did not classify every prose use.

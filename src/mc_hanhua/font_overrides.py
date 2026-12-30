@@ -91,7 +91,7 @@ def _scan_page(match: re.Match[str], pages: set[int]) -> None:
         pages.add(page)
 
 
-def _scan_font_json(data: bytes, chars: set[str]) -> None:
+def _scan_font_json(data: bytes, provider_sets: list[set[str]]) -> None:
     try:
         doc = json.loads(data.decode("utf-8-sig"))
     except (ValueError, UnicodeDecodeError):
@@ -108,12 +108,25 @@ def _scan_font_json(data: bytes, chars: set[str]) -> None:
         rows = provider.get("chars")
         if not isinstance(rows, list):
             continue
-        for row in rows:
-            if isinstance(row, str):
-                chars.update(ch for ch in row if not ch.isspace() and ord(ch) >= 0xA0)
+        provider_chars = {
+            ch
+            for row in rows
+            if isinstance(row, str)
+            for ch in row
+            if not ch.isspace() and ord(ch) >= 0xA0
+        }
+        if not provider_chars:
+            continue
+        if sum(1 for ch in provider_chars if (ord(ch) >> 8) in _CJK_PAGES) > _RESTYLE_CHAR_LIMIT:
+            provider_chars = {ch for ch in provider_chars if (ord(ch) >> 8) in _PUA_PAGES}
+        if provider_chars:
+            provider_sets.append(provider_chars)
 
 
-def _scan_zip(zf: zipfile.ZipFile, pages: set[int], chars: set[str], depth: int) -> None:
+def _scan_zip(zf: zipfile.ZipFile, depth: int) -> FontOverrides:
+    pages: set[int] = set()
+    provider_sets: list[set[str]] = []
+    nested: list[FontOverrides] = []
     for info in zf.infolist():
         if info.is_dir():
             continue
@@ -124,20 +137,24 @@ def _scan_zip(zf: zipfile.ZipFile, pages: set[int], chars: set[str], depth: int)
             _scan_page(match, pages)
         elif _FONT_JSON_RE.search(name):
             if info.file_size <= _MAX_JSON_BYTES:
-                _scan_font_json(zf.read(info), chars)
+                _scan_font_json(zf.read(info), provider_sets)
         elif depth < _MAX_NESTED_DEPTH and lower.endswith(_PACK_SUFFIXES) and info.file_size <= _MAX_NESTED_BYTES:
             try:
                 with zipfile.ZipFile(io.BytesIO(zf.read(info))) as inner:
-                    _scan_zip(inner, pages, chars, depth + 1)
+                    nested.append(_scan_zip(inner, depth + 1))
             except (zipfile.BadZipFile, OSError, RuntimeError):
                 continue
+    result = _drop_font_restyles(pages, provider_sets)
+    for child in nested:
+        result = result.union(child)
+    return result
 
 
 def scan_font_overrides(root: Path) -> FontOverrides:
     """Collect characters a resource pack under ``root`` redraws as glyphs."""
 
     pages: set[int] = set()
-    chars: set[str] = set()
+    provider_sets: list[set[str]] = []
     root = Path(root)
     if root.is_file():
         candidates = [root]
@@ -156,29 +173,47 @@ def scan_font_overrides(root: Path) -> FontOverrides:
                 elif _FONT_JSON_RE.search(rel):
                     try:
                         if path.stat().st_size <= _MAX_JSON_BYTES:
-                            _scan_font_json(path.read_bytes(), chars)
+                            _scan_font_json(path.read_bytes(), provider_sets)
                     except OSError:
                         continue
                 elif file_name.lower().endswith(_PACK_SUFFIXES):
                     candidates.append(path)
+    result = _drop_font_restyles(pages, provider_sets)
     for path in candidates:
         try:
             with zipfile.ZipFile(path) as zf:
-                _scan_zip(zf, pages, chars, 1)
+                result = result.union(_scan_zip(zf, 1))
         except (zipfile.BadZipFile, OSError, RuntimeError):
             continue
-    return _drop_font_restyles(pages, chars)
+    return result
 
 
 _CJK_PAGES = range(0x4E, 0xA0)
+_PUA_PAGES = range(0xE0, 0xF9)
 # Icon packs redraw a page or two; more than this is a whole-font restyle, not icons.
 _RESTYLE_PAGE_LIMIT = 8
 _RESTYLE_CHAR_LIMIT = 512
 
 
-def _drop_font_restyles(pages: set[int], chars: set[str]) -> FontOverrides:
+def _drop_font_restyles(pages: set[int], provider_sets: list[set[str]]) -> FontOverrides:
     if sum(1 for page in pages if page in _CJK_PAGES) > _RESTYLE_PAGE_LIMIT:
-        pages = {page for page in pages if page not in _CJK_PAGES}
-    if sum(1 for char in chars if (ord(char) >> 8) in _CJK_PAGES) > _RESTYLE_CHAR_LIMIT:
-        chars = {char for char in chars if (ord(char) >> 8) not in _CJK_PAGES}
+        pages = {page for page in pages if page in _PUA_PAGES}
+    # If a whole CJK font is split across multiple bitmap providers in one pack,
+    # strip only genuinely large CJK-heavy providers (>=32 CJK chars and >=50%
+    # CJK, keeping their PUA) so small mixed icon providers (e.g. '甲乙★●') are
+    # never erased.
+    cjk_heavy: list[int] = []
+    cjk_total: set[str] = set()
+    for idx, pset in enumerate(provider_sets):
+        cjk = {ch for ch in pset if (ord(ch) >> 8) in _CJK_PAGES}
+        if len(cjk) >= 32 and len(cjk) * 2 >= len(pset):
+            cjk_heavy.append(idx)
+            cjk_total.update(cjk)
+    drop_heavy = len(cjk_total) > _RESTYLE_CHAR_LIMIT
+    chars: set[str] = set()
+    for idx, pset in enumerate(provider_sets):
+        if drop_heavy and idx in cjk_heavy:
+            chars.update(ch for ch in pset if (ord(ch) >> 8) in _PUA_PAGES)
+        else:
+            chars.update(pset)
     return FontOverrides(frozenset(pages), frozenset(chars))
